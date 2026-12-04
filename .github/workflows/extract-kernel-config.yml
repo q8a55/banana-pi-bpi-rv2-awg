@@ -1,0 +1,167 @@
+
+name: Extract Banana Pi embedded kernel config
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    name: Inspect firmware kernel image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Install inspection tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            u-boot-tools device-tree-compiler \
+            python3 file binutils xz-utils gzip
+
+      - name: Download original firmware
+        env:
+          FIRMWARE_URL: ${{ secrets.FIRMWARE_DROPBOX_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$FIRMWARE_URL"
+          mkdir -p work report
+          curl -fL --retry 4 --retry-all-errors \
+            --connect-timeout 30 "$FIRMWARE_URL" \
+            -o work/firmware.bin
+          test "$(stat -c %s work/firmware.bin)" -gt 1000000
+          sha256sum work/firmware.bin | tee report/firmware-sha256.txt
+          file work/firmware.bin | tee report/firmware-file.txt
+
+      - name: Inspect FIT image
+        run: |
+          set -euo pipefail
+          dumpimage -l work/firmware.bin \
+            2>&1 | tee report/fit-image-list.txt
+
+          dumpimage -T flat_dt -p 0 \
+            -o work/kernel.bin work/firmware.bin
+
+          test -s work/kernel.bin
+          file work/kernel.bin | tee report/kernel-file.txt
+          sha256sum work/kernel.bin | tee report/kernel-sha256.txt
+
+          strings -a work/kernel.bin \
+            | grep -Ei 'Linux version|OpenWrt|Siflower|gcc version|6\.12\.85' \
+            | head -100 > report/kernel-strings.txt || true
+
+      - name: Search and extract embedded IKCONFIG
+        id: ikconfig
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import gzip
+          import pathlib
+          import sys
+
+          data = pathlib.Path("work/kernel.bin").read_bytes()
+          start_marker = b"IKCFG_ST"
+          end_marker = b"IKCFG_ED"
+
+          start = data.find(start_marker)
+          if start < 0:
+              pathlib.Path("report/ikconfig-status.txt").write_text(
+                  "IKCONFIG_START_MARKER_NOT_FOUND\n"
+              )
+              print("Embedded kernel configuration marker not found.")
+              sys.exit(0)
+
+          payload_start = start + len(start_marker)
+          end = data.find(end_marker, payload_start)
+
+          if end < 0:
+              pathlib.Path("report/ikconfig-status.txt").write_text(
+                  "IKCONFIG_END_MARKER_NOT_FOUND\n"
+              )
+              print("IKCONFIG start marker found, end marker missing.")
+              sys.exit(0)
+
+          payload = data[payload_start:end]
+
+          try:
+              config = gzip.decompress(payload)
+          except Exception as exc:
+              pathlib.Path("report/ikconfig-status.txt").write_text(
+                  "IKCONFIG_FOUND_BUT_DECOMPRESSION_FAILED\n"
+                  + str(exc) + "\n"
+              )
+              print("Embedded config decompression failed:", exc)
+              sys.exit(0)
+
+          pathlib.Path("report/kernel-config.gz").write_bytes(
+              gzip.compress(config)
+          )
+          pathlib.Path("report/kernel.config").write_bytes(config)
+          pathlib.Path("report/ikconfig-status.txt").write_text(
+              "IKCONFIG_EXTRACTED_SUCCESSFULLY\n"
+          )
+
+          print("Embedded kernel configuration extracted.")
+          print("Configuration size:", len(config))
+          PY
+
+          if [ -s report/kernel.config ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Calculate ABI from embedded configuration
+        if: steps.ikconfig.outputs.found == 'true'
+        run: |
+          set -euo pipefail
+
+          grep '=[ym]' report/kernel.config \
+            | LC_ALL=C sort \
+            > report/kernel-config-set.txt
+
+          test -s report/kernel-config-set.txt
+
+          md5sum report/kernel-config-set.txt \
+            | awk '{print $1}' \
+            | tee report/embedded-config-abi.txt
+
+          echo "Expected installed ABI:"
+          echo "a85e1c832b1c41a8efb4b9c2d2aad5bb"
+
+          echo "Calculated embedded-config ABI:"
+          cat report/embedded-config-abi.txt
+
+          if [ "$(cat report/embedded-config-abi.txt)" = \
+            "a85e1c832b1c41a8efb4b9c2d2aad5bb" ]; then
+            echo "MATCH: true" | tee report/embedded-config-result.txt
+          else
+            echo "MATCH: false" | tee report/embedded-config-result.txt
+          fi
+
+      - name: Extract relevant kernel options
+        if: steps.ikconfig.outputs.found == 'true'
+        run: |
+          set -euo pipefail
+
+          grep -E \
+            '^(CONFIG_(IKCONFIG|MODULES|SIFLOWER|PCIE_SF21|PHY_SF21|CRYPTO|WIREGUARD|NETFILTER|NFT|DEBUG_INFO|LOCALVERSION))' \
+            report/kernel.config \
+            > report/relevant-kernel-options.txt || true
+
+          grep -E '^(CONFIG_[A-Za-z0-9_]+=([ym]))$' \
+            report/kernel.config \
+            | wc -l > report/kernel-config-option-count.txt
+
+      - name: Upload kernel inspection report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: banana-pi-embedded-kernel-config
+          path: report/
+          if-no-files-found: warn
+          retention-days: 14
