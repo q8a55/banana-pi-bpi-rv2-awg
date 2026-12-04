@@ -19,6 +19,7 @@ jobs:
     steps:
       - name: Install inspection tools
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y squashfs-tools xz-utils python3 file
 
@@ -88,7 +89,6 @@ jobs:
 
           print("SquashFS candidates:", candidates)
 
-          # Select the largest valid filesystem.
           offset, size, compression, inodes, block_size = max(
               candidates, key=lambda x: x[1]
           )
@@ -112,7 +112,6 @@ jobs:
       - name: Extract root filesystem
         run: |
           set -euo pipefail
-
           unsquashfs -no-progress \
             -d work/rootfs \
             work/rootfs.squashfs
@@ -149,15 +148,16 @@ jobs:
             fi
 
             echo "=== Kernel modules ==="
-            find "$ROOT/lib/modules" \
-              -type f \
-              \( -name "*.ko" \
-              -o -name "modules.dep" \
-              -o -name "modules.alias" \
-              -o -name "modules.builtin" \
-              -o -name "modules.order" \) \
-              -printf '%P\t%s bytes\n' \
-              2>/dev/null | sort
+            if [ -d "$ROOT/lib/modules" ]; then
+              find "$ROOT/lib/modules" \
+                -type f \
+                \( -name "*.ko" \
+                -o -name "modules.dep" \
+                -o -name "modules.alias" \
+                -o -name "modules.builtin" \
+                -o -name "modules.order" \) \
+                -printf '%P\t%s bytes\n' | sort
+            fi
 
             echo "=== Build artefacts ==="
             find "$ROOT" -type f \
@@ -170,33 +170,32 @@ jobs:
               -o -name "utsrelease.h" \
               -o -name "compile.h" \
               -o -name ".vermagic" \) \
-              -printf '%P\t%s bytes\n' \
-              2>/dev/null | sort
+              -printf '%P\t%s bytes\n' | sort
 
             echo "=== Source and header directories ==="
-            find "$ROOT/usr/src" "$ROOT/lib/modules" \
-              -maxdepth 5 -type d \
-              \( -name build \
-              -o -name source \
-              -o -name include \
-              -o -name "linux-headers*" \) \
-              -printf '%P\n' \
-              2>/dev/null | sort
+            for d in "$ROOT/usr/src" "$ROOT/lib/modules"; do
+              if [ -d "$d" ]; then
+                find "$d" -maxdepth 5 -type d \
+                  \( -name build \
+                  -o -name source \
+                  -o -name include \
+                  -o -name "linux-headers*" \) \
+                  -printf '%P\n'
+              fi
+            done
 
             echo "=== Expected ABI references ==="
             grep -R -a -n -m 5 \
               "$EXPECTED_KERNEL_ABI" \
               "$ROOT/etc" \
               "$ROOT/lib/modules" \
-              "$ROOT/usr/lib" \
-              2>/dev/null || true
+              "$ROOT/usr/lib" 2>/dev/null || true
 
             echo "=== Kernel version references ==="
             grep -R -a -n -m 5 \
               "6\.12\.85" \
               "$ROOT/etc" \
-              "$ROOT/lib/modules" \
-              2>/dev/null || true
+              "$ROOT/lib/modules" 2>/dev/null || true
 
           } > report/rootfs-analysis.txt
 
@@ -214,11 +213,13 @@ jobs:
             fi
           done
 
-          find "$ROOT/lib/modules" \
-            -type f -name "*.ko" \
-            -exec sha256sum {} + \
-            2>/dev/null | sort \
-            > report/kernel-module-sha256.txt || true
+          if [ -d "$ROOT/lib/modules" ]; then
+            find "$ROOT/lib/modules" \
+              -type f -name "*.ko" \
+              -exec sha256sum {} + \
+              2>/dev/null | sort \
+              > report/kernel-module-sha256.txt || true
+          fi
 
           cat report/rootfs-analysis.txt
 
