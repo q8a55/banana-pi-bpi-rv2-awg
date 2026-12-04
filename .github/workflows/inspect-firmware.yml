@@ -1,4 +1,5 @@
 
+
 name: Inspect Banana Pi firmware image
 
 on:
@@ -28,199 +29,109 @@ jobs:
           FIRMWARE_URL: ${{ secrets.FIRMWARE_DROPBOX_URL }}
         run: |
           set -euo pipefail
-
           test -n "$FIRMWARE_URL" || {
             echo "ERROR: Missing FIRMWARE_DROPBOX_URL secret"
             exit 1
           }
-
           mkdir -p work report
-
           curl -fL --retry 4 --retry-all-errors \
             --connect-timeout 30 \
             "$FIRMWARE_URL" \
             -o work/firmware.bin
-
           test "$(stat -c %s work/firmware.bin)" -gt 1000000
-
           file work/firmware.bin | tee report/firmware-file.txt
           sha256sum work/firmware.bin | tee report/firmware-sha256.txt
 
       - name: Locate SquashFS
         run: |
           set -euo pipefail
-
           python3 - <<'PY'
           import struct
-
           data = open("work/firmware.bin", "rb").read()
           candidates = []
           pos = 0
-
           while True:
               pos = data.find(b"hsqs", pos)
               if pos < 0:
                   break
-
               if pos + 48 <= len(data):
-                  f = struct.unpack_from(
-                      "<4sIIIIHHHHHHQQ", data, pos
-                  )
-
+                  f = struct.unpack_from("<4sIIIIHHHHHHQQ", data, pos)
                   magic, inodes, mtime, block_size, fragments, \
                   compression, block_log, flags, no_ids, \
                   major, minor, root_inode, bytes_used = f
-
                   if (
-                      major == 4
-                      and minor == 0
+                      major == 4 and minor == 0
                       and 0 < bytes_used <= len(data) - pos
                       and block_size >= 4096
                   ):
-                      candidates.append(
-                          (pos, bytes_used, compression,
-                           inodes, block_size)
-                      )
-
+                      candidates.append((pos, bytes_used, compression, inodes, block_size))
               pos += 4
-
           if not candidates:
               raise SystemExit("No valid SquashFS v4 found")
-
           print("SquashFS candidates:", candidates)
-
-          offset, size, compression, inodes, block_size = max(
-              candidates, key=lambda x: x[1]
-          )
-
+          offset, size, compression, inodes, block_size = max(candidates, key=lambda x: x[1])
           with open("work/rootfs.squashfs", "wb") as out:
               out.write(data[offset:offset + size])
-
           with open("report/squashfs-offset.txt", "w") as out:
-              out.write(
-                  f"offset={offset}\n"
-                  f"bytes_used={size}\n"
-                  f"compression_id={compression}\n"
-                  f"inodes={inodes}\n"
-                  f"block_size={block_size}\n"
-              )
+              out.write(f"offset={offset}\nbytes_used={size}\ncompression_id={compression}\ninodes={inodes}\nblock_size={block_size}\n")
           PY
-
-          unsquashfs -s work/rootfs.squashfs \
-            | tee report/squashfs-superblock.txt
+          unsquashfs -s work/rootfs.squashfs | tee report/squashfs-superblock.txt
 
       - name: Extract root filesystem
         run: |
           set -euo pipefail
-          unsquashfs -no-progress \
-            -d work/rootfs \
-            work/rootfs.squashfs
+          sudo unsquashfs -no-progress -d work/rootfs work/rootfs.squashfs
 
       - name: Inspect kernel and build artefacts
         run: |
           set -euo pipefail
-
           ROOT=work/rootfs
-
           {
             echo "=== Firmware identity ==="
-
-            for f in \
-              etc/openwrt_release \
-              etc/os-release \
-              etc/openwrt_version
-            do
+            for f in etc/openwrt_release etc/os-release etc/openwrt_version; do
               if [ -f "$ROOT/$f" ]; then
                 echo "--- $f"
                 cat "$ROOT/$f"
               fi
             done
-
             echo "=== APK world ==="
-            if [ -f "$ROOT/etc/apk/world" ]; then
-              cat "$ROOT/etc/apk/world"
-            fi
-
+            if [ -f "$ROOT/etc/apk/world" ]; then cat "$ROOT/etc/apk/world"; fi
             echo "=== Installed package database ==="
             if [ -f "$ROOT/lib/apk/db/installed" ]; then
-              cp "$ROOT/lib/apk/db/installed" \
-                report/apk-installed.txt
+              cp "$ROOT/lib/apk/db/installed" report/apk-installed.txt
             fi
-
             echo "=== Kernel modules ==="
             if [ -d "$ROOT/lib/modules" ]; then
-              find "$ROOT/lib/modules" \
-                -type f \
-                \( -name "*.ko" \
-                -o -name "modules.dep" \
-                -o -name "modules.alias" \
-                -o -name "modules.builtin" \
-                -o -name "modules.order" \) \
+              find "$ROOT/lib/modules" -type f \
+                \( -name "*.ko" -o -name "modules.dep" -o -name "modules.alias" -o -name "modules.builtin" -o -name "modules.order" \) \
                 -printf '%P\t%s bytes\n' | sort
             fi
-
             echo "=== Build artefacts ==="
             find "$ROOT" -type f \
-              \( -name "Module.symvers" \
-              -o -name "System.map" \
-              -o -name "vmlinux" \
-              -o -name ".config" \
-              -o -name "auto.conf" \
-              -o -name "autoconf.h" \
-              -o -name "utsrelease.h" \
-              -o -name "compile.h" \
-              -o -name ".vermagic" \) \
+              \( -name "Module.symvers" -o -name "System.map" -o -name "vmlinux" -o -name ".config" -o -name "auto.conf" -o -name "autoconf.h" -o -name "utsrelease.h" -o -name "compile.h" -o -name ".vermagic" \) \
               -printf '%P\t%s bytes\n' | sort
-
             echo "=== Source and header directories ==="
             for d in "$ROOT/usr/src" "$ROOT/lib/modules"; do
               if [ -d "$d" ]; then
                 find "$d" -maxdepth 5 -type d \
-                  \( -name build \
-                  -o -name source \
-                  -o -name include \
-                  -o -name "linux-headers*" \) \
+                  \( -name build -o -name source -o -name include -o -name "linux-headers*" \) \
                   -printf '%P\n'
               fi
             done
-
             echo "=== Expected ABI references ==="
-            grep -R -a -n -m 5 \
-              "$EXPECTED_KERNEL_ABI" \
-              "$ROOT/etc" \
-              "$ROOT/lib/modules" \
-              "$ROOT/usr/lib" 2>/dev/null || true
-
+            grep -R -a -n -m 5 "$EXPECTED_KERNEL_ABI" "$ROOT/etc" "$ROOT/lib/modules" "$ROOT/usr/lib" 2>/dev/null || true
             echo "=== Kernel version references ==="
-            grep -R -a -n -m 5 \
-              "6\.12\.85" \
-              "$ROOT/etc" \
-              "$ROOT/lib/modules" 2>/dev/null || true
-
+            grep -R -a -n -m 5 "6\.12\.85" "$ROOT/etc" "$ROOT/lib/modules" 2>/dev/null || true
           } > report/rootfs-analysis.txt
-
-          for f in \
-            etc/apk/world \
-            lib/apk/db/installed \
-            lib/modules/6.12.85/modules.dep \
-            lib/modules/6.12.85/modules.builtin \
-            lib/modules/6.12.85/modules.alias \
-            etc/openwrt_release
-          do
+          for f in etc/apk/world lib/apk/db/installed lib/modules/6.12.85/modules.dep lib/modules/6.12.85/modules.builtin lib/modules/6.12.85/modules.alias etc/openwrt_release; do
             if [ -f "$ROOT/$f" ]; then
               mkdir -p "report/$(dirname "$f")"
               cp "$ROOT/$f" "report/$f"
             fi
           done
-
           if [ -d "$ROOT/lib/modules" ]; then
-            find "$ROOT/lib/modules" \
-              -type f -name "*.ko" \
-              -exec sha256sum {} + \
-              2>/dev/null | sort \
-              > report/kernel-module-sha256.txt || true
+            find "$ROOT/lib/modules" -type f -name "*.ko" -exec sha256sum {} + 2>/dev/null | sort > report/kernel-module-sha256.txt || true
           fi
-
           cat report/rootfs-analysis.txt
 
       - name: Upload inspection report
