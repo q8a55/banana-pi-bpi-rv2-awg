@@ -1,5 +1,4 @@
 
-
 name: Recover Banana Pi kernel ABI
 
 on:
@@ -71,7 +70,6 @@ jobs:
 
           sudo unsquashfs -no-progress \
             -d work/rootfs work/rootfs.squashfs
-
           sudo chown -R "$(id -u):$(id -g)" work/rootfs
           test -s work/rootfs/lib/apk/db/installed
 
@@ -124,19 +122,34 @@ jobs:
           done < ../report/installed-kmods.txt
 
           make defconfig
-          cp .config ../report/openwrt-config.txt
 
+          cp .config ../report/openwrt-config.txt
           grep -E '^(CONFIG_TARGET_|CONFIG_PACKAGE_kmod-)' .config \
             > ../report/selected-target-and-kmods.txt || true
 
       - name: Configure and compile target kernel
+        id: kernel_build
+        continue-on-error: true
         run: |
-          set -euo pipefail
+          set -uo pipefail
           cd openwrt
+
+          set +e
           make target/linux/compile -j2 V=s 2>&1 | tee ../report/kernel-build.log
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+
+          echo "$BUILD_STATUS" > ../report/kernel-build-exit-code.txt
+
+          if [ "$BUILD_STATUS" -eq 0 ]; then
+            echo "Kernel compilation completed successfully."
+          else
+            echo "Kernel compilation failed with exit code $BUILD_STATUS."
+            echo "Continuing to inspect the generated ABI file."
+          fi
 
       - name: Calculate and compare ABI
-        id: abi
+        if: always()
         run: |
           set -euo pipefail
           cd openwrt
@@ -153,19 +166,25 @@ jobs:
 
           ABI="$(tr -d '[:space:]' < "${files[0]}")"
 
+          if [ -z "$ABI" ]; then
+            echo "The generated .vermagic file is empty."
+            exit 1
+          fi
+
           echo "$ABI" | tee ../report/recovered-abi.txt
           echo "Recovered ABI: $ABI"
           echo "Expected ABI:  $EXPECTED_ABI"
 
+          cp "${files[0]}" ../report/kernel.vermagic
+
           if [ "$ABI" = "$EXPECTED_ABI" ]; then
             echo "MATCH: true" | tee ../report/abi-result.txt
-            echo "match=true" >> "$GITHUB_OUTPUT"
           else
             echo "MATCH: false" | tee ../report/abi-result.txt
-            echo "match=false" >> "$GITHUB_OUTPUT"
           fi
 
-          cp "${files[0]}" ../report/kernel.vermagic
+          echo "Kernel build step outcome: ${{ steps.kernel_build.outcome }}" \
+            | tee ../report/kernel-build-outcome.txt
 
       - name: Upload recovery report
         if: always()
