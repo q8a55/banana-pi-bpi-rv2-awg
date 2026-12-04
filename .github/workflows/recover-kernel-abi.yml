@@ -68,23 +68,31 @@ jobs:
               out.write(data[offset:offset+size])
           print(f"SquashFS offset={offset}, size={size}")
           PY
-          unsquashfs -ignore-devices -no-progress \
+
+          sudo unsquashfs -no-progress \
             -d work/rootfs work/rootfs.squashfs
+
+          sudo chown -R "$(id -u):$(id -g)" work/rootfs
+          test -s work/rootfs/lib/apk/db/installed
 
       - name: Extract installed kernel module package list
         run: |
           set -euo pipefail
           DB=work/rootfs/lib/apk/db/installed
           test -s "$DB"
+
           awk '
             /^P:kmod-/ { print substr($0,3) }
           ' "$DB" | sort -u > report/installed-kmods.txt
+
           test -s report/installed-kmods.txt
           echo "Installed kmod packages:"
           cat report/installed-kmods.txt
+
           if [ -f work/rootfs/etc/apk/world ]; then
             cp work/rootfs/etc/apk/world report/apk-world.txt
           fi
+
           cp "$DB" report/apk-installed.txt
 
       - name: Checkout exact OpenWrt source
@@ -100,6 +108,7 @@ jobs:
         run: |
           set -euo pipefail
           cd openwrt
+
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
@@ -116,6 +125,7 @@ jobs:
 
           make defconfig
           cp .config ../report/openwrt-config.txt
+
           grep -E '^(CONFIG_TARGET_|CONFIG_PACKAGE_kmod-)' .config \
             > ../report/selected-target-and-kmods.txt || true
 
@@ -142,6 +152,7 @@ jobs:
           fi
 
           ABI="$(tr -d '[:space:]' < "${files[0]}")"
+
           echo "$ABI" | tee ../report/recovered-abi.txt
           echo "Recovered ABI: $ABI"
           echo "Expected ABI:  $EXPECTED_ABI"
