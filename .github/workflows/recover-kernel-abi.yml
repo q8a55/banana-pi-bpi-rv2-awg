@@ -1,0 +1,164 @@
+
+name: Recover Banana Pi kernel ABI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OPENWRT_COMMIT: 6639b15f624e51eb574b187bdd3361ad28f5a88d
+  EXPECTED_ABI: a85e1c832b1c41a8efb4b9c2d2aad5bb
+
+jobs:
+  recover:
+    name: Reconstruct kernel configuration and ABI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib \
+            gettext git libncurses-dev libssl-dev python3 python3-distutils \
+            python3-setuptools rsync unzip zlib1g-dev file wget curl \
+            libelf-dev device-tree-compiler qemu-utils squashfs-tools xz-utils \
+            zstd cpio
+
+      - name: Download firmware
+        env:
+          FIRMWARE_URL: ${{ secrets.FIRMWARE_DROPBOX_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$FIRMWARE_URL"
+          mkdir -p work report
+          curl -fL --retry 4 --retry-all-errors \
+            --connect-timeout 30 "$FIRMWARE_URL" \
+            -o work/firmware.bin
+          test "$(stat -c %s work/firmware.bin)" -gt 1000000
+          sha256sum work/firmware.bin | tee report/firmware-sha256.txt
+          file work/firmware.bin | tee report/firmware-file.txt
+
+      - name: Extract firmware root filesystem
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import struct
+          data = open("work/firmware.bin", "rb").read()
+          found = []
+          pos = 0
+          while True:
+              pos = data.find(b"hsqs", pos)
+              if pos < 0:
+                  break
+              if pos + 48 <= len(data):
+                  f = struct.unpack_from("<4sIIIIHHHHHHQQ", data, pos)
+                  if f[9] == 4 and f[10] == 0 and 0 < f[12] <= len(data)-pos:
+                      found.append((pos, f[12]))
+              pos += 4
+          if not found:
+              raise SystemExit("SquashFS v4 not found")
+          offset, size = max(found, key=lambda x: x[1])
+          with open("work/rootfs.squashfs", "wb") as out:
+              out.write(data[offset:offset+size])
+          print(f"SquashFS offset={offset}, size={size}")
+          PY
+          unsquashfs -no-progress -d work/rootfs work/rootfs.squashfs
+
+      - name: Extract installed kernel module package list
+        run: |
+          set -euo pipefail
+          DB=work/rootfs/lib/apk/db/installed
+          test -s "$DB"
+          awk '
+            /^P:kmod-/ { print substr($0,3) }
+          ' "$DB" | sort -u > report/installed-kmods.txt
+          test -s report/installed-kmods.txt
+          echo "Installed kmod packages:"
+          cat report/installed-kmods.txt
+          if [ -f work/rootfs/etc/apk/world ]; then
+            cp work/rootfs/etc/apk/world report/apk-world.txt
+          fi
+          cp "$DB" report/apk-installed.txt
+
+      - name: Checkout exact OpenWrt source
+        run: |
+          set -euo pipefail
+          git clone https://github.com/openwrt/openwrt.git openwrt
+          cd openwrt
+          git checkout "$OPENWRT_COMMIT"
+          test "$(git rev-parse HEAD)" = "$OPENWRT_COMMIT"
+          git log -1 --format=fuller | tee ../report/openwrt-commit.txt
+
+      - name: Prepare feeds and target configuration
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          cat > .config <<'EOF'
+          CONFIG_TARGET_siflower=y
+          CONFIG_TARGET_siflower_sf21=y
+          CONFIG_TARGET_DEVICE_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand=y
+          EOF
+
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            printf 'CONFIG_PACKAGE_%s=m\n' "$pkg" >> .config
+          done < ../report/installed-kmods.txt
+
+          make defconfig
+          cp .config ../report/openwrt-config.txt
+          grep -E '^(CONFIG_TARGET_|CONFIG_PACKAGE_kmod-)' .config \
+            > ../report/selected-target-and-kmods.txt || true
+
+      - name: Configure and compile target kernel
+        run: |
+          set -euo pipefail
+          cd openwrt
+          make target/linux/compile -j2 V=s 2>&1 | tee ../report/kernel-build.log
+
+      - name: Calculate and compare ABI
+        id: abi
+        run: |
+          set -euo pipefail
+          cd openwrt
+
+          mapfile -t files < <(
+            find build_dir -type f -path '*/linux-*/.vermagic' -print
+          )
+
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "Expected exactly one kernel .vermagic file; found ${#files[@]}"
+            printf '%s\n' "${files[@]}"
+            exit 1
+          fi
+
+          ABI="$(tr -d '[:space:]' < "${files[0]}")"
+          echo "$ABI" | tee ../report/recovered-abi.txt
+          echo "Recovered ABI: $ABI"
+          echo "Expected ABI:  $EXPECTED_ABI"
+
+          if [ "$ABI" = "$EXPECTED_ABI" ]; then
+            echo "MATCH: true" | tee ../report/abi-result.txt
+            echo "match=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "MATCH: false" | tee ../report/abi-result.txt
+            echo "match=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          cp "${files[0]}" ../report/kernel.vermagic
+
+      - name: Upload recovery report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: banana-pi-kernel-abi-recovery
+          path: report/
+          if-no-files-found: warn
+          retention-days: 14
