@@ -1,0 +1,269 @@
+
+name: Audit Banana Pi modem stack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Extract modem drivers and configuration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Install inspection tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            squashfs-tools xz-utils \
+            python3 file binutils \
+            device-tree-compiler
+
+      - name: Download original firmware
+        env:
+          FIRMWARE_URL: ${{ secrets.FIRMWARE_DROPBOX_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$FIRMWARE_URL"
+          mkdir -p work report
+          curl -fL --retry 4 --retry-all-errors \
+            --connect-timeout 30 "$FIRMWARE_URL" \
+            -o work/firmware.bin
+          sha256sum work/firmware.bin \
+            | tee report/firmware-sha256.txt
+
+      - name: Extract SquashFS root filesystem
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import pathlib
+          import struct
+
+          image = pathlib.Path("work/firmware.bin").read_bytes()
+          magic = b"hsqs"
+          offset = image.find(magic)
+
+          if offset < 0:
+              raise SystemExit("SquashFS superblock not found")
+
+          if len(image) < offset + 48:
+              raise SystemExit("Incomplete SquashFS superblock")
+
+          superblock = image[offset:offset + 48]
+          fields = struct.unpack("<5I6H8Q", superblock)
+
+          inode_count = fields[0]
+          block_size = fields[3]
+          compression = fields[4]
+          bytes_used = fields[8]
+
+          print("SquashFS offset:", offset)
+          print("SquashFS bytes:", bytes_used)
+          print("Compression:", compression)
+          print("Inodes:", inode_count)
+          print("Block size:", block_size)
+
+          pathlib.Path("work/rootfs.squashfs").write_bytes(
+              image[offset:offset + bytes_used]
+          )
+
+          pathlib.Path("report/squashfs-info.txt").write_text(
+              f"offset={offset}\n"
+              f"bytes_used={bytes_used}\n"
+              f"compression={compression}\n"
+              f"inodes={inode_count}\n"
+              f"block_size={block_size}\n"
+          )
+          PY
+
+          unsquashfs -no-progress -no-exit-code \
+            -d work/rootfs work/rootfs.squashfs \
+            2>&1 | tee report/unsquashfs.log
+
+          test -d work/rootfs/etc
+          test -f work/rootfs/lib/apk/db/installed
+
+      - name: Extract installed modem package metadata
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          db = pathlib.Path(
+              "work/rootfs/lib/apk/db/installed"
+          ).read_text(errors="replace")
+
+          blocks = db.split("\n\n")
+          selected = []
+
+          pattern = re.compile(
+              r"qmodem|qmi|mhi|wwan|quectel|fibocom|simcom|"
+              r"usb-serial|usb-net|modem|tom_modem|ubus-at",
+              re.I
+          )
+
+          for block in blocks:
+              name = re.search(r"(?m)^P:(.*)$", block)
+              if name and pattern.search(name.group(1)):
+                  selected.append(block.strip())
+
+          pathlib.Path(
+              "report/modem-packages.txt"
+          ).write_text("\n\n".join(selected) + "\n")
+
+          world = pathlib.Path(
+              "work/rootfs/etc/apk/world"
+          )
+          if world.exists():
+              lines = [
+                  x for x in world.read_text(errors="replace").splitlines()
+                  if pattern.search(x)
+              ]
+              pathlib.Path(
+                  "report/modem-world-packages.txt"
+              ).write_text("\n".join(lines) + "\n")
+          PY
+
+      - name: Inventory modem kernel modules
+        run: |
+          set -euo pipefail
+
+          ROOT=work/rootfs/lib/modules/6.12.85
+          test -d "$ROOT"
+
+          find "$ROOT" -maxdepth 1 -type f \
+            \( -iname '*qmi*' \
+            -o -iname '*mhi*' \
+            -o -iname '*wwan*' \
+            -o -iname '*usb*serial*' \
+            -o -iname '*qcserial*' \
+            -o -iname '*cdc*' \
+            -o -iname '*option*' \) \
+            -printf '%f %s bytes\n' \
+            | sort \
+            | tee report/modem-module-list.txt
+
+          : > report/modem-module-metadata.txt
+
+          for f in "$ROOT"/*.ko; do
+            case "$(basename "$f")" in
+              *qmi*|*mhi*|*wwan*|*usb*serial*|*qcserial*|*cdc*|option*)
+                {
+                  echo
+                  echo "===== $(basename "$f") ====="
+                  sha256sum "$f"
+                  file "$f"
+                  readelf -p .modinfo "$f" 2>/dev/null || true
+                  strings "$f" | grep -E \
+                    'vermagic=|depends=|alias=|firmware=|description=|author=|version=' \
+                    || true
+                } >> report/modem-module-metadata.txt
+                ;;
+            esac
+          done
+
+          for f in modules.dep modules.alias modules.softdep modules.builtin; do
+            if [ -f "$ROOT/$f" ]; then
+              cp "$ROOT/$f" "report/$f"
+            fi
+          done
+
+      - name: Collect modem configuration and scripts
+        run: |
+          set -euo pipefail
+
+          ROOT=work/rootfs
+          OUT=report/modem-stack-files
+          mkdir -p "$OUT"
+
+          for p in \
+            etc/config \
+            etc/hotplug.d \
+            etc/init.d \
+            etc/modules.d \
+            etc/modules-boot.d \
+            etc/uci-defaults \
+            etc/board.d \
+            usr/share/qmodem \
+            usr/share/rpcd/acl.d \
+            usr/libexec/rpcd \
+            lib/firmware
+          do
+            if [ -e "$ROOT/$p" ]; then
+              mkdir -p "$OUT/$(dirname "$p")"
+              cp -a "$ROOT/$p" "$OUT/$p"
+            fi
+          done
+
+          mkdir -p "$OUT/usr/bin"
+          find "$ROOT/usr/bin" -maxdepth 1 -type f \
+            \( -iname '*modem*' \
+            -o -iname '*qmi*' \
+            -o -iname '*firehose*' \
+            -o -iname '*sms*' \) \
+            -exec cp -a {} "$OUT/usr/bin/" \; 2>/dev/null || true
+
+          mkdir -p "$OUT/usr/sbin"
+          find "$ROOT/usr/sbin" -maxdepth 1 -type f \
+            -iname '*modem*' \
+            -exec cp -a {} "$OUT/usr/sbin/" \; 2>/dev/null || true
+
+          find "$OUT" -type f -printf '%p %s bytes\n' \
+            | sort > report/modem-files-list.txt
+
+      - name: Inspect modem identifiers and driver references
+        run: |
+          set -euo pipefail
+
+          ROOT=work/rootfs
+          OUT=report/modem-identifiers.txt
+
+          {
+            echo "=== USB IDs from QModem configuration ==="
+            grep -RniE \
+              'vendor_id|product_id|manufacturer_id|device_id' \
+              "$ROOT/usr/share/qmodem" 2>/dev/null || true
+
+            echo
+            echo "=== PCI IDs from module metadata ==="
+            grep -RniE \
+              'pci:v|17CB|2C7C|2CB7|0306|0308' \
+              "$ROOT/lib/modules/6.12.85" 2>/dev/null || true
+
+            echo
+            echo "=== Modem driver references in scripts ==="
+            grep -RniE \
+              'pcie_mhi|qmi_wwan|wwan|/dev/ttyUSB|/dev/mhi|cdc-wdm|MBIM|QMI' \
+              "$ROOT/etc" "$ROOT/usr/share/qmodem" \
+              2>/dev/null || true
+          } > "$OUT"
+
+      - name: Archive modem stack
+        if: always()
+        run: |
+          set -euo pipefail
+
+          if [ -d report/modem-stack-files ]; then
+            tar -czf report/modem-stack-files.tar.gz \
+              -C report modem-stack-files
+          fi
+
+          find report -maxdepth 2 -type f \
+            -printf '%p %s bytes\n' \
+            | sort > report/report-index.txt
+
+      - name: Upload modem audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: banana-pi-modem-stack-audit
+          path: report/
+          if-no-files-found: warn
+          retention-days: 14
