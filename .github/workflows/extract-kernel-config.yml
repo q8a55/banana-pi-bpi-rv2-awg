@@ -1,4 +1,5 @@
 
+
 name: Extract Banana Pi embedded kernel config
 
 on:
@@ -9,7 +10,7 @@ permissions:
 
 jobs:
   inspect:
-    name: Inspect firmware kernel image
+    name: Decompress and inspect kernel image
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -36,22 +37,44 @@ jobs:
           sha256sum work/firmware.bin | tee report/firmware-sha256.txt
           file work/firmware.bin | tee report/firmware-file.txt
 
-      - name: Inspect FIT image
+      - name: Extract compressed kernel from FIT
         run: |
           set -euo pipefail
+
           dumpimage -l work/firmware.bin \
             2>&1 | tee report/fit-image-list.txt
 
           dumpimage -T flat_dt -p 0 \
-            -o work/kernel.bin work/firmware.bin
+            -o work/kernel-compressed.bin work/firmware.bin
+
+          test -s work/kernel-compressed.bin
+
+          file work/kernel-compressed.bin \
+            | tee report/kernel-compressed-file.txt
+
+          sha256sum work/kernel-compressed.bin \
+            | tee report/kernel-compressed-sha256.txt
+
+      - name: Decompress LZMA kernel
+        run: |
+          set -euo pipefail
+
+          lzma -dc work/kernel-compressed.bin \
+            > work/kernel.bin
 
           test -s work/kernel.bin
+
           file work/kernel.bin | tee report/kernel-file.txt
-          sha256sum work/kernel.bin | tee report/kernel-sha256.txt
+          stat -c 'Decompressed kernel size: %s bytes' \
+            work/kernel.bin | tee report/kernel-size.txt
+
+          sha256sum work/kernel.bin \
+            | tee report/kernel-sha256.txt
 
           strings -a work/kernel.bin \
-            | grep -Ei 'Linux version|OpenWrt|Siflower|gcc version|6\.12\.85' \
-            | head -100 > report/kernel-strings.txt || true
+            | grep -Ei \
+              'Linux version|OpenWrt|Siflower|gcc version|6\.12\.85|IKCFG' \
+            | head -200 > report/kernel-strings.txt || true
 
       - name: Search and extract embedded IKCONFIG
         id: ikconfig
@@ -68,11 +91,12 @@ jobs:
           end_marker = b"IKCFG_ED"
 
           start = data.find(start_marker)
+
           if start < 0:
               pathlib.Path("report/ikconfig-status.txt").write_text(
-                  "IKCONFIG_START_MARKER_NOT_FOUND\n"
+                  "IKCONFIG_START_MARKER_NOT_FOUND_AFTER_LZMA_DECOMPRESSION\n"
               )
-              print("Embedded kernel configuration marker not found.")
+              print("IKCONFIG marker not found in decompressed kernel.")
               sys.exit(0)
 
           payload_start = start + len(start_marker)
@@ -97,10 +121,11 @@ jobs:
               print("Embedded config decompression failed:", exc)
               sys.exit(0)
 
+          pathlib.Path("report/kernel.config").write_bytes(config)
           pathlib.Path("report/kernel-config.gz").write_bytes(
               gzip.compress(config)
           )
-          pathlib.Path("report/kernel.config").write_bytes(config)
+
           pathlib.Path("report/ikconfig-status.txt").write_text(
               "IKCONFIG_EXTRACTED_SUCCESSFULLY\n"
           )
