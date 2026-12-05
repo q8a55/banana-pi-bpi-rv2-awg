@@ -51,22 +51,35 @@ jobs:
           if offset < 0:
               raise SystemExit("SquashFS superblock not found")
 
-          if len(image) < offset + 48:
+          if len(image) < offset + 96:
               raise SystemExit("Incomplete SquashFS superblock")
 
-          superblock = image[offset:offset + 48]
-          fields = struct.unpack("<5I6H8Q", superblock)
+          superblock = image[offset:offset + 96]
 
-          inode_count = fields[0]
+          fields = struct.unpack("<4s4I6H8Q", superblock)
+
+          if fields[0] != magic:
+              raise SystemExit("Invalid SquashFS magic")
+
+          inode_count = fields[1]
           block_size = fields[3]
-          compression = fields[4]
-          bytes_used = fields[8]
+          compression = fields[5]
+          major = fields[9]
+          minor = fields[10]
+          bytes_used = fields[12]
+
+          if bytes_used < 96:
+              raise SystemExit("Invalid SquashFS size")
+
+          if offset + bytes_used > len(image):
+              raise SystemExit("SquashFS extends beyond firmware image")
 
           print("SquashFS offset:", offset)
           print("SquashFS bytes:", bytes_used)
           print("Compression:", compression)
           print("Inodes:", inode_count)
           print("Block size:", block_size)
+          print("Version:", major, minor)
 
           pathlib.Path("work/rootfs.squashfs").write_bytes(
               image[offset:offset + bytes_used]
@@ -78,10 +91,12 @@ jobs:
               f"compression={compression}\n"
               f"inodes={inode_count}\n"
               f"block_size={block_size}\n"
+              f"version={major}.{minor}\n"
           )
           PY
 
           unsquashfs -no-progress -no-exit-code \
+            -ignore-errors -processors 2 \
             -d work/rootfs work/rootfs.squashfs \
             2>&1 | tee report/unsquashfs.log
 
@@ -121,6 +136,7 @@ jobs:
           world = pathlib.Path(
               "work/rootfs/etc/apk/world"
           )
+
           if world.exists():
               lines = [
                   x for x in world.read_text(errors="replace").splitlines()
