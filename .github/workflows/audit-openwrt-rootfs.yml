@@ -1,0 +1,531 @@
+
+name: Audit OpenWrt 25.12.6 RootFS
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "GitHub Actions build run ID"
+        required: true
+        default: "47633935437"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: banana-pi-rootfs-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Extract and audit NAND rootfs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    env:
+      BUILD_RUN_ID: ${{ inputs.run_id }}
+      ARTIFACT_NAME: banana-pi-openwrt-25.12.6
+
+    steps:
+      - name: Install extraction tools
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            squashfs-tools \
+            python3 \
+            python3-pip \
+            file \
+            xz-utils \
+            zstd \
+            jq \
+            unzip
+
+          unsquashfs -version
+          python3 --version
+
+      - name: Download original build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifact
+
+          gh run download "$BUILD_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "$ARTIFACT_NAME" \
+            --dir artifact
+
+          echo "Downloaded files:"
+          find artifact -type f -printf '%p %s bytes\n'
+
+          SYSUPGRADE="$(find artifact -type f \
+            -name '*bpi-rv2*nand*squashfs-sysupgrade.bin' \
+            -print -quit)"
+
+          if [ -z "$SYSUPGRADE" ]; then
+            echo "ERROR: NAND sysupgrade image not found"
+            exit 1
+          fi
+
+          echo "$SYSUPGRADE" > sysupgrade-path.txt
+
+          echo "Selected image:"
+          cat sysupgrade-path.txt
+
+      - name: Verify image and locate SquashFS
+        run: |
+          set -euo pipefail
+
+          IMAGE="$(cat sysupgrade-path.txt)"
+
+          file "$IMAGE"
+          sha256sum "$IMAGE"
+
+          python3 - "$IMAGE" > squashfs-offset.txt <<'PY'
+          import sys
+
+          path = sys.argv[1]
+          signature = b"hsqs"
+
+          with open(path, "rb") as f:
+              offset = 0
+              overlap = b""
+
+              while True:
+                  chunk = f.read(1024 * 1024)
+                  if not chunk:
+                      break
+
+                  data = overlap + chunk
+                  pos = data.find(signature)
+
+                  if pos >= 0:
+                      print(offset - len(overlap) + pos)
+                      break
+
+                  overlap = data[-3:]
+                  offset += len(chunk)
+              else:
+                  raise SystemExit("SquashFS signature not found")
+
+              if pos < 0:
+                  raise SystemExit("SquashFS signature not found")
+          PY
+
+          OFFSET="$(cat squashfs-offset.txt)"
+
+          echo "SquashFS offset: $OFFSET"
+
+          if [ "$OFFSET" -le 0 ]; then
+            echo "ERROR: Invalid SquashFS offset"
+            exit 1
+          fi
+
+          unsquashfs -s -o "$OFFSET" "$IMAGE"
+
+      - name: Extract SquashFS root filesystem
+        run: |
+          set -euo pipefail
+
+          IMAGE="$(cat sysupgrade-path.txt)"
+          OFFSET="$(cat squashfs-offset.txt)"
+
+          mkdir -p rootfs
+
+          unsquashfs \
+            -no-progress \
+            -o "$OFFSET" \
+            -d rootfs \
+            "$IMAGE"
+
+          test -d rootfs/etc
+          test -d rootfs/lib
+
+          echo "RootFS extracted successfully"
+
+          du -sh rootfs
+          find rootfs -maxdepth 2 -type d | sort \
+            > rootfs-directories.txt
+
+      - name: Inventory init scripts and UCI configuration
+        run: |
+          set -euo pipefail
+
+          mkdir -p reports
+
+          {
+            echo "=== INIT SCRIPTS ==="
+            if [ -d rootfs/etc/init.d ]; then
+              find rootfs/etc/init.d -maxdepth 1 \
+                -type f -printf '%f\n' | sort
+            fi
+
+            echo
+            echo "=== RC.D LINKS ==="
+            if [ -d rootfs/etc/rc.d ]; then
+              find rootfs/etc/rc.d -maxdepth 1 \
+                -printf '%f -> %l\n' | sort
+            fi
+
+            echo
+            echo "=== UCI CONFIG FILES ==="
+            if [ -d rootfs/etc/config ]; then
+              find rootfs/etc/config -maxdepth 1 \
+                -type f -printf '%f\n' | sort
+            fi
+          } > reports/init-uci-inventory.txt
+
+          {
+            echo "=== QMODEM INIT SCRIPTS ==="
+
+            for name in \
+              pcie_mhi \
+              qmodem \
+              qmodem-settings \
+              qmodem-smsd \
+              sms-forwarder \
+              quectel-CM \
+              quectel-cm
+            do
+              if [ -f "rootfs/etc/init.d/$name" ]; then
+                echo
+                echo "### $name"
+                cat "rootfs/etc/init.d/$name"
+              fi
+            done
+
+            echo
+            echo "=== QMODEM UCI FILES ==="
+
+            for name in qmodem modem sms; do
+              if [ -f "rootfs/etc/config/$name" ]; then
+                echo
+                echo "### $name"
+                cat "rootfs/etc/config/$name"
+              fi
+            done
+          } > reports/qmodem-init-config.txt
+
+          {
+            echo "=== MHI AND RMNET FILES ==="
+
+            find rootfs -type f \
+              \( -iname '*mhi*' \
+              -o -iname '*rmnet*' \
+              -o -iname '*quectel*' \) \
+              -printf '%p\n' | sort
+
+            echo
+            echo "=== KERNEL MODULES ==="
+
+            find rootfs/lib/modules -type f \
+              \( -name '*mhi*.ko*' \
+              -o -name '*amneziawg*.ko*' \
+              -o -name '*rmnet*.ko*' \) \
+              -printf '%p\n' 2>/dev/null | sort
+          } > reports/modem-kernel-files.txt
+
+          {
+            echo "=== AWG FILES ==="
+
+            find rootfs -type f \
+              \( -iname '*amneziawg*' \
+              -o -iname '*awg*' \
+              -o -iname '*wireguard*' \) \
+              -printf '%p\n' | sort
+
+            echo
+            echo "=== NETWORK CONFIG REFERENCES ==="
+
+            grep -R -n -i -E \
+              'amneziawg|wireguard|awg' \
+              rootfs/etc/config \
+              rootfs/etc/modules.d \
+              rootfs/etc/modules-boot.d \
+              2>/dev/null || true
+          } > reports/awg-files.txt
+
+      - name: Inspect APK packages and dependencies
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import re
+          import sys
+          import tarfile
+          import gzip
+          import io
+          import json
+          from pathlib import Path
+
+          artifact = Path("artifact")
+          rootfs = Path("rootfs")
+          reports = Path("reports")
+          reports.mkdir(exist_ok=True)
+
+          apk_files = list(artifact.rglob("*.apk"))
+
+          if not apk_files:
+              raise SystemExit("ERROR: No APK packages found")
+
+          def read_apk(path):
+              result = {
+                  "file": str(path),
+                  "name": None,
+                  "version": None,
+                  "depends": [],
+                  "files": [],
+                  "error": None,
+              }
+
+              try:
+                  with tarfile.open(path, "r:*") as outer:
+                      members = outer.getmembers()
+
+                      pkginfo = next(
+                          (m for m in members if m.name.endswith(".PKGINFO")),
+                          None
+                      )
+
+                      if pkginfo:
+                          content = outer.extractfile(pkginfo).read().decode(
+                              "utf-8", "replace"
+                          )
+
+                          for line in content.splitlines():
+                              if line.startswith("pkgname = "):
+                                  result["name"] = line.split(" = ", 1)[1]
+                              elif line.startswith("pkgver = "):
+                                  result["version"] = line.split(" = ", 1)[1]
+                              elif line.startswith("depend = "):
+                                  result["depends"].append(
+                                      line.split(" = ", 1)[1]
+                                  )
+
+                      data_member = next(
+                          (
+                              m for m in members
+                              if m.name in ("data.tar.gz", "data.tar.xz",
+                                            "data.tar.zst", "data.tar")
+                          ),
+                          None
+                      )
+
+                      if data_member:
+                          raw = outer.extractfile(data_member).read()
+
+                          if data_member.name.endswith(".gz"):
+                              mode = "r:gz"
+                          elif data_member.name.endswith(".xz"):
+                              mode = "r:xz"
+                          elif data_member.name.endswith(".zst"):
+                              mode = "r:*"
+                          else:
+                              mode = "r:"
+
+                          if data_member.name.endswith(".zst"):
+                              result["error"] = "zstd data archive requires separate decoder"
+                          else:
+                              with tarfile.open(
+                                  fileobj=io.BytesIO(raw),
+                                  mode=mode
+                              ) as inner:
+                                  result["files"] = [
+                                      m.name for m in inner.getmembers()
+                                  ]
+
+              except Exception as exc:
+                  result["error"] = str(exc)
+
+              return result
+
+          records = [read_apk(p) for p in apk_files]
+
+          by_name = {}
+          for record in records:
+              if record["name"]:
+                  by_name[record["name"]] = record
+
+          roots = {
+              "qmodem",
+              "qmodem-settings",
+              "qmodem-smsd",
+              "qmodem-seal",
+              "libqmodem-sms",
+              "sms-forwarder-next",
+              "sms-tool_q",
+              "tom_modem",
+              "ubus-at-daemon",
+              "quectel-CM-5G-M",
+              "modem_scan",
+              "pcie_mhi",
+              "kmod-pcie_mhi",
+              "kmod-amneziawg",
+              "amneziawg-tools",
+              "luci-app-qmodem-next",
+              "luci-proto-amneziawg",
+          }
+
+          selected = set()
+          missing = set()
+          queue = list(roots)
+
+          while queue:
+              name = queue.pop()
+              if name in selected:
+                  continue
+
+              selected.add(name)
+
+              record = by_name.get(name)
+              if not record:
+                  missing.add(name)
+                  continue
+
+              for dep in record["depends"]:
+                  dep_name = re.split(r"[<>=~]", dep, 1)[0].strip()
+                  if dep_name and dep_name not in selected:
+                      if dep_name in by_name:
+                          queue.append(dep_name)
+
+          with open(reports / "apk-inventory.tsv", "w") as f:
+              f.write("name\tversion\tfile\tfile_count\terror\n")
+              for r in sorted(records, key=lambda x: x["name"] or x["file"]):
+                  f.write(
+                      f'{r["name"] or ""}\t{r["version"] or ""}\t'
+                      f'{r["file"]}\t{len(r["files"])}\t'
+                      f'{r["error"] or ""}\n'
+                  )
+
+          with open(reports / "apk-dependencies.txt", "w") as f:
+              for name in sorted(selected):
+                  r = by_name.get(name)
+                  if not r:
+                      f.write(f"{name}: NOT FOUND IN ARTIFACT\n")
+                      continue
+                  f.write(
+                      f'{name} {r["version"]}\n'
+                      f'  APK: {r["file"]}\n'
+                  )
+                  for dep in r["depends"]:
+                      f.write(f"  depends: {dep}\n")
+
+              f.write("\n=== MISSING ROOT OR TRANSITIVE PACKAGES ===\n")
+              for name in sorted(missing):
+                  f.write(name + "\n")
+
+          interesting = []
+          for name in sorted(roots):
+              r = by_name.get(name)
+              if not r:
+                  continue
+              for item in r["files"]:
+                  if (
+                      item.startswith("etc/init.d/")
+                      or item.startswith("etc/config/")
+                      or item.endswith(".ko")
+                      or "/modules/" in item
+                      or "qmodem" in item.lower()
+                      or "quectel" in item.lower()
+                  ):
+                      interesting.append((name, item))
+
+          with open(reports / "apk-interesting-files.txt", "w") as f:
+              for name, item in interesting:
+                  f.write(f"{name}\t/{item}\n")
+
+          with open(reports / "apk-summary.json", "w") as f:
+              json.dump({
+                  "apk_count": len(records),
+                  "packages_with_metadata": len(by_name),
+                  "root_packages": sorted(roots),
+                  "selected_dependency_closure": sorted(selected),
+                  "missing_packages": sorted(missing),
+                  "packages_with_errors": [
+                      r["name"] or r["file"]
+                      for r in records if r["error"]
+                  ],
+              }, f, indent=2)
+
+          print("APK files:", len(apk_files))
+          print("Packages with metadata:", len(by_name))
+          print("Selected dependency closure:", len(selected))
+          print("Missing selected packages:", len(missing))
+          print("Packages with extraction errors:",
+                sum(bool(r["error"]) for r in records))
+          PY
+
+      - name: Compare package files with extracted rootfs
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+
+          rootfs = Path("rootfs")
+          report = Path("reports/apk-rootfs-comparison.txt")
+
+          lines = []
+          for line in Path("reports/apk-interesting-files.txt").read_text().splitlines():
+              if not line.strip():
+                  continue
+
+              package, item = line.split("\t", 1)
+              relative = item.lstrip("/")
+              exists = (rootfs / relative).exists()
+              lines.append(
+                  f"{'PRESENT' if exists else 'MISSING'}\t{package}\t/{relative}"
+              )
+
+          report.write_text("\n".join(lines) + "\n")
+
+          missing = [line for line in lines if line.startswith("MISSING\t")]
+          print("Interesting APK files:", len(lines))
+          print("Not found in rootfs:", len(missing))
+          PY
+
+      - name: Collect final audit report
+        if: always()
+        run: |
+          set -euo pipefail
+
+          mkdir -p reports
+
+          {
+            echo "Build run ID: $BUILD_RUN_ID"
+            echo "Artifact: $ARTIFACT_NAME"
+            echo "Audit time:"
+            date -u
+            echo
+            echo "Sysupgrade image:"
+            cat sysupgrade-path.txt 2>/dev/null || true
+            echo
+            echo "SquashFS offset:"
+            cat squashfs-offset.txt 2>/dev/null || true
+            echo
+            echo "RootFS size:"
+            du -sh rootfs 2>/dev/null || true
+          } > reports/audit-info.txt
+
+          find reports -maxdepth 1 -type f -printf '%f %s bytes\n' \
+            | sort > reports/report-files.txt
+
+          echo "Audit reports:"
+          find reports -maxdepth 1 -type f -print
+
+      - name: Upload rootfs audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: banana-pi-rootfs-audit
+          path: |
+            reports/
+            rootfs-directories.txt
+          if-no-files-found: warn
+          retention-days: 14
