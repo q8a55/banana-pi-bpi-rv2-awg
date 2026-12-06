@@ -45,8 +45,16 @@ jobs:
             jq \
             unzip
 
-          unsquashfs -version
           python3 --version
+          file --version | head -n 1
+
+          # unsquashfs -version may return exit code 1
+          # even when it prints its version successfully.
+          unsquashfs -version || true
+
+          command -v unsquashfs
+          command -v python3
+          command -v gh
 
       - name: Download original build artifact
         env:
@@ -154,8 +162,6 @@ jobs:
 
           sudo chown -R "$(id -u):$(id -g)" rootfs
           sudo chmod -R u+rwX rootfs
-
-          echo "RootFS ownership and read permissions prepared"
 
           find rootfs -maxdepth 2 -type d | sort \
             > rootfs-directories.txt
@@ -271,12 +277,12 @@ jobs:
             "https://raw.githubusercontent.com/7Ji/adumpk/${ADUMPK_COMMIT}/adumpk.py" \
             -o tools/adumpk.py
 
-          echo "Parser commit: $ADUMPK_COMMIT"
-
-          python3 tools/adumpk.py --help
+          test -s tools/adumpk.py
 
           sha256sum tools/adumpk.py \
             > reports/adumpk-parser-sha256.txt
+
+          python3 tools/adumpk.py --help
 
       - name: Parse APK v3 metadata and dependencies
         run: |
@@ -363,10 +369,13 @@ jobs:
               return value.strip()
 
           for record in records:
-              providers.setdefault(record["name"], []).append(record["name"])
+              providers.setdefault(record["name"], []).append(
+                  record["name"]
+              )
 
               for provide in record["provides"]:
                   provided = dep_name(provide)
+
                   if provided:
                       providers.setdefault(provided, []).append(
                           record["name"]
@@ -403,7 +412,6 @@ jobs:
                   continue
 
               selected.add(name)
-
               record = by_name.get(name)
 
               if not record:
@@ -492,9 +500,6 @@ jobs:
           if len(records) == 0:
               raise SystemExit("ERROR: No APK metadata was parsed")
 
-          if parse_errors:
-              print("WARNING: Some APK files could not be parsed")
-
           required_roots = {
               "qmodem",
               "qmodem-settings",
@@ -532,6 +537,7 @@ jobs:
           )
 
           records = {}
+
           for path in Path("apk-metadata").glob("*.json"):
               data = json.loads(path.read_text())
               info = data["pkginfo"]
@@ -540,7 +546,6 @@ jobs:
           apk_by_name = {}
 
           for apk in Path("artifact").rglob("*.apk"):
-              stem = apk.name.rsplit("-", 1)[0]
               for name in records:
                   if apk.name.startswith(name + "-"):
                       apk_by_name[name] = apk
@@ -601,7 +606,9 @@ jobs:
                   })
 
               except Exception as exc:
-                  errors.append(f"{name}: extraction failed: {exc}")
+                  errors.append(
+                      f"{name}: extraction failed: {exc}"
+                  )
 
           Path("reports/apk-extracted-packages.json").write_text(
               json.dumps({
@@ -613,10 +620,6 @@ jobs:
           print("Packages extracted:", len(extracted))
           print("Extraction errors:", len(errors))
 
-          if errors:
-              for error in errors:
-                  print(error)
-
           if not extracted:
               raise SystemExit("ERROR: No APK payloads extracted")
           PY
@@ -626,16 +629,13 @@ jobs:
           set -euo pipefail
 
           python3 <<'PY'
-          import json
           from pathlib import Path
 
           rootfs = Path("rootfs")
           extracted = Path("apk-extracted")
           output = Path("reports/apk-rootfs-comparison.tsv")
 
-          lines = [
-              "status\tpackage\tpath"
-          ]
+          lines = ["status\tpackage\tpath"]
 
           total = 0
           missing = 0
@@ -672,39 +672,55 @@ jobs:
       - name: Collect final audit report
         if: always()
         run: |
-          set -euo pipefail
+          # This step must never hide the original failure.
+          set +e
 
           mkdir -p reports
 
           {
-            echo "Build run ID: $BUILD_RUN_ID"
-            echo "Artifact: $ARTIFACT_NAME"
+            echo "Build run ID: ${BUILD_RUN_ID:-unknown}"
+            echo "Artifact: ${ARTIFACT_NAME:-unknown}"
             echo "Audit time:"
             date -u
 
             echo
             echo "Sysupgrade image:"
-            cat sysupgrade-path.txt 2>/dev/null || true
+            if [ -f sysupgrade-path.txt ]; then
+              cat sysupgrade-path.txt
+            else
+              echo "Not downloaded"
+            fi
 
             echo
             echo "SquashFS offset:"
-            cat squashfs-offset.txt 2>/dev/null || true
+            if [ -f squashfs-offset.txt ]; then
+              cat squashfs-offset.txt
+            else
+              echo "Not calculated"
+            fi
 
             echo
             echo "RootFS size:"
-            du -sh rootfs 2>/dev/null || true
+            if [ -d rootfs ]; then
+              du -sh rootfs
+            else
+              echo "Not extracted"
+            fi
 
             echo
             echo "APK count:"
-            find artifact -type f -name '*.apk' 2>/dev/null | wc -l
-          } > reports/audit-info.txt
+            if [ -d artifact ]; then
+              find artifact -type f -name '*.apk' | wc -l
+            else
+              echo "Artifact unavailable"
+            fi
+          } > reports/audit-info.txt 2>&1
 
           find reports -maxdepth 1 -type f \
             -printf '%f %s bytes\n' \
-            | sort > reports/report-files.txt
+            | sort > reports/report-files.txt 2>/dev/null
 
-          echo "Audit reports:"
-          find reports -maxdepth 1 -type f -print
+          echo "Audit report collection finished"
 
       - name: Upload rootfs audit reports
         if: always()
