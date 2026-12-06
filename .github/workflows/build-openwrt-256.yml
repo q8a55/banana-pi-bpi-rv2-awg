@@ -1,0 +1,298 @@
+name: Build OpenWrt 25.12.6 - Banana Pi BPI-RV2
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-openwrt-256.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: banana-pi-openwrt-256
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build NAND firmware with RM520N-GL and AWG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      OPENWRT_COMMIT: 64900e756efa667774214f9c6b17c113222e01f7
+      QMODEM_COMMIT: cf4185da37e4b4c55d91508b359baaccb0ed8a86
+      AWG_COMMIT: 7c92bf59fd028621adf0572415b91d532faed3c5
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/powershell
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            flex \
+            bison \
+            g++ \
+            gawk \
+            gcc-multilib \
+            gettext \
+            git \
+            libelf-dev \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            python3-dev \
+            python3-setuptools \
+            python3-pyelftools \
+            rsync \
+            swig \
+            time \
+            unzip \
+            wget \
+            zlib1g-dev \
+            file \
+            curl \
+            jq \
+            xsltproc \
+            zstd
+
+      - name: Checkout OpenWrt source
+        run: |
+          git init openwrt
+          cd openwrt
+          git remote add origin https://github.com/openwrt/openwrt.git
+          git fetch --depth 1 origin "$OPENWRT_COMMIT"
+          git checkout --detach FETCH_HEAD
+
+          test "$(git rev-parse HEAD)" = "$OPENWRT_COMMIT"
+
+          echo "OpenWrt commit:"
+          git rev-parse HEAD
+
+      - name: Checkout QModem source
+        run: |
+          git clone https://github.com/FUjr/QModem.git qmodem-src
+          cd qmodem-src
+          git checkout --detach "$QMODEM_COMMIT"
+
+          test "$(git rev-parse HEAD)" = "$QMODEM_COMMIT"
+
+          echo "QModem commit:"
+          git rev-parse HEAD
+
+      - name: Checkout AmneziaWG feed
+        run: |
+          git clone https://github.com/2Grey/awg-openwrt.git awg-src
+          cd awg-src
+          git checkout --detach "$AWG_COMMIT"
+
+          test "$(git rev-parse HEAD)" = "$AWG_COMMIT"
+
+          echo "AWG commit:"
+          git rev-parse HEAD
+
+      - name: Integrate local package feeds
+        run: |
+          set -e
+
+          cd openwrt
+
+          mkdir -p feeds/qmodem
+          mkdir -p feeds/awg
+
+          QMODEM_ROOT="$(realpath ../qmodem-src)"
+          AWG_ROOT="$(realpath ../awg-src)"
+
+          for base in application driver luci; do
+            find "$QMODEM_ROOT/$base" \
+              -mindepth 2 \
+              -maxdepth 2 \
+              -type f \
+              -name Makefile \
+              -printf '%h\n' |
+            while read -r package_dir; do
+              package_name="$(basename "$package_dir")"
+
+              if [ -e "feeds/qmodem/$package_name" ]; then
+                echo "Duplicate QModem package: $package_name"
+                exit 1
+              fi
+
+              ln -s "$package_dir" "feeds/qmodem/$package_name"
+            done
+          done
+
+          ln -s "$QMODEM_ROOT/version.mk" feeds/version.mk
+
+          ln -s "$AWG_ROOT/kmod-amneziawg" \
+            feeds/awg/kmod-amneziawg
+
+          ln -s "$AWG_ROOT/amneziawg-tools" \
+            feeds/awg/amneziawg-tools
+
+          ln -s "$AWG_ROOT/luci-proto-amneziawg" \
+            feeds/awg/luci-proto-amneziawg
+
+          echo "src-link qmodem $PWD/feeds/qmodem" >> feeds.conf.default
+          echo "src-link awg $PWD/feeds/awg" >> feeds.conf.default
+
+          echo "QModem packages:"
+          find feeds/qmodem -mindepth 1 -maxdepth 1 -type l
+
+          echo "AWG packages:"
+          find feeds/awg -mindepth 1 -maxdepth 1 -type l
+
+      - name: Update package feeds
+        run: |
+          cd openwrt
+
+          ./scripts/feeds update -a
+
+          ./scripts/feeds install -p qmodem \
+            pcie_mhi \
+            qmodem \
+            qmodem-settings \
+            qmodem-smsd \
+            sms-forwarder-next \
+            tom_modem \
+            ubus-at-daemon \
+            sms-tool_q \
+            modem_scan \
+            quectel-CM-5G-M \
+            libqmodem-sms
+
+          ./scripts/feeds install -p qmodem \
+            luci-app-qmodem-next
+
+          ./scripts/feeds install -p awg \
+            kmod-amneziawg \
+            amneziawg-tools \
+            luci-proto-amneziawg
+
+      - name: Configure Banana Pi BPI-RV2 NAND
+        run: |
+          cd openwrt
+
+          cat > .config <<'EOF'
+          CONFIG_TARGET_siflower=y
+          CONFIG_TARGET_siflower_sf21=y
+          CONFIG_TARGET_DEVICE_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand=y
+
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-base=y
+
+          CONFIG_PACKAGE_pcie_mhi=y
+          CONFIG_PACKAGE_qmodem=y
+          CONFIG_PACKAGE_qmodem-settings=y
+          CONFIG_PACKAGE_qmodem-smsd=y
+          CONFIG_PACKAGE_sms-forwarder-next=y
+
+          CONFIG_PACKAGE_qmodem_INCLUDE_ADD_PCI_SUPPORT=y
+          CONFIG_PACKAGE_qmodem_VENDOR_MHI_PCIe_DRIVER=y
+          CONFIG_PACKAGE_qmodem_USE_TOM_CUSTOMIZED_QUECTEL_CM=y
+          CONFIG_PACKAGE_qmodem_INCLUDE_ndisc6=y
+
+          CONFIG_PACKAGE_luci-app-qmodem-next=y
+
+          CONFIG_PACKAGE_kmod-amneziawg=y
+          CONFIG_PACKAGE_amneziawg-tools=y
+          CONFIG_PACKAGE_luci-proto-amneziawg=y
+          EOF
+
+          make defconfig
+
+          echo "Selected target:"
+          grep -E '^CONFIG_TARGET_(siflower|DEVICE_siflower)' .config
+
+          echo "Selected modem and AWG packages:"
+          grep -E 'CONFIG_PACKAGE_(pcie_mhi|qmodem|sms-forwarder|luci-app-qmodem|kmod-amneziawg|amneziawg-tools|luci-proto-amneziawg)' .config
+
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand=y' .config)" -eq 1
+
+      - name: Download sources
+        run: |
+          cd openwrt
+          make download -j2
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          cd openwrt
+          make -j2 V=s 2>&1 | tee ../build.log
+
+      - name: Collect build report
+        if: always()
+        run: |
+          mkdir -p reports
+
+          cp openwrt/.config reports/ 2>/dev/null || true
+          cp build.log reports/ 2>/dev/null || true
+
+          {
+            echo "OpenWrt commit: $OPENWRT_COMMIT"
+            echo "QModem commit: $QMODEM_COMMIT"
+            echo "AWG commit: $AWG_COMMIT"
+            echo
+            echo "Build date:"
+            date -u
+            echo
+            echo "Runner:"
+            uname -a
+          } > reports/build-info.txt
+
+          if [ -f openwrt/.config ]; then
+            grep -E '^CONFIG_TARGET_|^CONFIG_PACKAGE_(pcie_mhi|qmodem|sms-forwarder|luci-app-qmodem|kmod-amneziawg|amneziawg-tools|luci-proto-amneziawg)' \
+              openwrt/.config > reports/selected-config.txt || true
+          fi
+
+          if [ -d openwrt/bin/targets/siflower/sf21 ]; then
+            find openwrt/bin/targets/siflower/sf21 \
+              -type f -exec sha256sum {} \; \
+              > reports/firmware-sha256.txt
+
+            find openwrt/bin/targets/siflower/sf21 \
+              -maxdepth 1 -type f \
+              > reports/firmware-files.txt
+          fi
+
+          if [ -d openwrt/bin/packages ]; then
+            find openwrt/bin/packages \
+              -type f \
+              \( -name '*pcie_mhi*' \
+              -o -name '*qmodem*' \
+              -o -name '*amneziawg*' \
+              -o -name '*sms-forwarder*' \) \
+              > reports/modem-awg-packages.txt
+          fi
+
+          find openwrt/build_dir \
+            -name '.vermagic' \
+            -type f \
+            -exec sh -c 'echo "### $1"; cat "$1"' _ {} \; \
+            > reports/kernel-vermagic.txt 2>/dev/null || true
+
+          find openwrt/build_dir \
+            -name 'pcie_mhi.ko' \
+            -o -name 'amneziawg.ko' \
+            > reports/kernel-modules.txt 2>/dev/null || true
+
+      - name: Upload firmware and packages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: banana-pi-openwrt-25.12.6
+          path: |
+            openwrt/bin/targets/siflower/sf21/
+            openwrt/bin/packages/
+            reports/
+          if-no-files-found: warn
+          retention-days: 14
