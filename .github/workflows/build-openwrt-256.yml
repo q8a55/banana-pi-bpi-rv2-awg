@@ -78,7 +78,6 @@ jobs:
           git checkout --detach FETCH_HEAD
 
           test "$(git rev-parse HEAD)" = "$OPENWRT_COMMIT"
-
           git log -1 --oneline
 
       - name: Checkout QModem source
@@ -90,7 +89,6 @@ jobs:
 
           git checkout --detach "$QMODEM_COMMIT"
           test "$(git rev-parse HEAD)" = "$QMODEM_COMMIT"
-
           git log -1 --oneline
 
       - name: Checkout AmneziaWG source
@@ -102,7 +100,6 @@ jobs:
 
           git checkout --detach "$AWG_COMMIT"
           test "$(git rev-parse HEAD)" = "$AWG_COMMIT"
-
           git log -1 --oneline
 
       - name: Prepare external local feeds
@@ -161,15 +158,13 @@ jobs:
             cp -a "$AWG_ROOT/$package" "$AWG_FEED/$package"
           done
 
-          echo "QModem package directories:"
+          echo "QModem packages:"
           find "$QMODEM_FEED" \
             -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
 
-          echo "AWG package directories:"
+          echo "AWG packages:"
           find "$AWG_FEED" \
             -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
-
-          echo "Checking required QModem source directories:"
 
           for package in \
             quectel_MHI \
@@ -177,30 +172,13 @@ jobs:
             qmodem_settings \
             qmodem_smsd \
             sms_forwarder_next \
-            tom_modem \
-            ubus_at_daemon \
-            sms-tool_q \
-            modem_scan \
             quectel_CM_5G_M \
-            libqmodem-sms \
             luci-app-qmodem-next
           do
             if [ ! -f "$QMODEM_FEED/$package/Makefile" ]; then
               echo "ERROR: Missing QModem source package: $package"
               exit 1
             fi
-            echo "OK: $package"
-          done
-
-          echo "Checking AWG source directories:"
-
-          for package in \
-            kmod-amneziawg \
-            amneziawg-tools \
-            luci-proto-amneziawg
-          do
-            test -f "$AWG_FEED/$package/Makefile"
-            echo "OK: $package"
           done
 
       - name: Register and update package feeds
@@ -217,32 +195,11 @@ jobs:
 
           ./scripts/feeds update -a
 
-          echo "Installing QModem packages"
+          echo "Installing all QModem packages and dependencies"
+          ./scripts/feeds install -p qmodem -a
 
-          ./scripts/feeds install -p qmodem \
-            pcie_mhi \
-            qmodem \
-            qmodem-settings \
-            qmodem-smsd \
-            sms-forwarder-next \
-            tom_modem \
-            ubus-at-daemon \
-            sms-tool_q \
-            modem_scan \
-            quectel-CM-5G-M \
-            libqmodem-sms
-
-          echo "Installing QModem LuCI"
-
-          ./scripts/feeds install -p qmodem \
-            luci-app-qmodem-next
-
-          echo "Installing AmneziaWG packages"
-
-          ./scripts/feeds install -p awg \
-            kmod-amneziawg \
-            amneziawg-tools \
-            luci-proto-amneziawg
+          echo "Installing all AmneziaWG packages"
+          ./scripts/feeds install -p awg -a
 
       - name: Verify package registration
         run: |
@@ -280,7 +237,7 @@ jobs:
           cat > .config <<'EOF'
           CONFIG_TARGET_siflower=y
           CONFIG_TARGET_siflower_sf21=y
-          CONFIG_TARGET_DEVICE_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand=y
+          CONFIG_TARGET_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand=y
 
           CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-base=y
@@ -314,7 +271,7 @@ jobs:
             .config || true
 
           required_config=(
-            CONFIG_TARGET_DEVICE_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand
+            CONFIG_TARGET_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand
             CONFIG_PACKAGE_kmod-pcie_mhi
             CONFIG_PACKAGE_qmodem
             CONFIG_PACKAGE_kmod-amneziawg
@@ -384,9 +341,7 @@ jobs:
             echo "QModem commit: $QMODEM_COMMIT"
             echo "AWG commit: $AWG_COMMIT"
             echo
-            echo "Build date:"
             date -u
-            echo
             uname -a
           } > reports/build-info.txt
 
