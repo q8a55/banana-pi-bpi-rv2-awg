@@ -27,6 +27,7 @@ jobs:
     env:
       BUILD_RUN_ID: ${{ inputs.run_id }}
       ARTIFACT_NAME: banana-pi-openwrt-25.12.6
+      ADUMPK_COMMIT: 8b2502314b06a41f497c4340639f923a1b670911
 
     steps:
       - name: Install extraction tools
@@ -43,11 +44,10 @@ jobs:
             jq \
             unzip
 
-          python3 --version
           command -v unsquashfs
+          command -v python3
           command -v gh
 
-          # unsquashfs -version can return exit code 1.
           unsquashfs -version || true
 
       - name: Download original build artifact
@@ -63,7 +63,6 @@ jobs:
             --name "$ARTIFACT_NAME" \
             --dir artifact
 
-          echo "=== Downloaded artifact ==="
           find artifact -type f -printf '%p %s bytes\n'
 
           IMAGE="$(find artifact -type f \
@@ -77,8 +76,6 @@ jobs:
 
           printf '%s\n' "$IMAGE" > sysupgrade-path.txt
 
-          echo "Selected image: $IMAGE"
-
       - name: Verify image and locate SquashFS
         run: |
           set -euo pipefail
@@ -91,12 +88,12 @@ jobs:
           python3 - "$IMAGE" > squashfs-offset.txt <<'PY'
           import sys
 
-          image = sys.argv[1]
+          path = sys.argv[1]
           signature = b"hsqs"
           overlap = b""
           offset = 0
 
-          with open(image, "rb") as f:
+          with open(path, "rb") as f:
               while True:
                   chunk = f.read(1024 * 1024)
 
@@ -113,17 +110,14 @@ jobs:
                   overlap = data[-3:]
                   offset += len(chunk)
               else:
-                  raise SystemExit("ERROR: SquashFS signature not found")
+                  raise SystemExit("SquashFS signature not found")
           PY
 
           OFFSET="$(cat squashfs-offset.txt)"
 
           echo "SquashFS offset: $OFFSET"
 
-          if ! [[ "$OFFSET" =~ ^[0-9]+$ ]]; then
-            echo "ERROR: Invalid SquashFS offset"
-            exit 1
-          fi
+          [[ "$OFFSET" =~ ^[0-9]+$ ]]
 
           unsquashfs -s -o "$OFFSET" "$IMAGE"
 
@@ -148,7 +142,6 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" rootfs
           sudo chmod -R u+rwX rootfs
 
-          echo "=== RootFS extraction successful ==="
           du -sh rootfs
 
           find rootfs -maxdepth 2 -type d | sort \
@@ -247,26 +240,43 @@ jobs:
               2>/dev/null || true
           } > reports/awg-files.txt
 
-      - name: Parse APK metadata and extract package payloads
+      - name: Install pinned ADB APK parser
+        run: |
+          set -euo pipefail
+
+          mkdir -p tools
+
+          curl -fL \
+            "https://raw.githubusercontent.com/7Ji/adumpk/${ADUMPK_COMMIT}/adumpk.py" \
+            -o tools/adumpk.py
+
+          test -s tools/adumpk.py
+
+          sha256sum tools/adumpk.py \
+            > reports/adumpk-parser-sha256.txt
+
+          python3 tools/adumpk.py --help
+
+      - name: Parse APK v3 metadata and dependencies
         run: |
           set -euo pipefail
 
           python3 <<'PY'
-          import io
           import json
           import re
-          import tarfile
+          import subprocess
+          import sys
           from pathlib import Path
 
           artifact = Path("artifact")
-          rootfs = Path("rootfs")
+          metadata_dir = Path("apk-metadata")
           reports = Path("reports")
-          extracted_root = Path("apk-extracted")
+          parser = Path("tools/adumpk.py")
 
+          metadata_dir.mkdir(exist_ok=True)
           reports.mkdir(exist_ok=True)
-          extracted_root.mkdir(exist_ok=True)
 
-          required_roots = {
+          required = {
               "qmodem",
               "qmodem-settings",
               "qmodem-smsd",
@@ -277,7 +287,7 @@ jobs:
               "luci-proto-amneziawg",
           }
 
-          optional_roots = {
+          optional = {
               "qmodem-seal",
               "libqmodem-sms",
               "sms-forwarder-next",
@@ -288,104 +298,6 @@ jobs:
               "modem_scan",
           }
 
-          def read_pkginfo(apk_path):
-              with tarfile.open(apk_path, "r:*") as outer:
-                  member = next(
-                      (
-                          m for m in outer.getmembers()
-                          if Path(m.name).name == ".PKGINFO"
-                      ),
-                      None
-                  )
-
-                  if member is None:
-                      raise ValueError("APK has no .PKGINFO")
-
-                  stream = outer.extractfile(member)
-
-                  if stream is None:
-                      raise ValueError("Cannot read .PKGINFO")
-
-                  text = stream.read().decode(
-                      "utf-8", errors="replace"
-                  )
-
-              info = {
-                  "depends": [],
-                  "provides": [],
-              }
-
-              for line in text.splitlines():
-                  match = re.match(
-                      r"^\s*([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$",
-                      line
-                  )
-
-                  if not match:
-                      continue
-
-                  key, value = match.groups()
-
-                  if key in ("depend", "provides"):
-                      info[
-                          "depends" if key == "depend" else "provides"
-                      ].append(value)
-                  else:
-                      info[key] = value
-
-              if not info.get("pkgname"):
-                  raise ValueError("Missing pkgname in .PKGINFO")
-
-              return info
-
-          def extract_payload(apk_path, destination):
-              with tarfile.open(apk_path, "r:*") as outer:
-                  payload = next(
-                      (
-                          m for m in outer.getmembers()
-                          if Path(m.name).name.startswith("data.tar")
-                      ),
-                      None
-                  )
-
-                  if payload is None:
-                      raise ValueError("APK has no data.tar payload")
-
-                  stream = outer.extractfile(payload)
-
-                  if stream is None:
-                      raise ValueError("Cannot read data.tar payload")
-
-                  raw = stream.read()
-
-              destination.mkdir(parents=True, exist_ok=True)
-
-              with tarfile.open(
-                  fileobj=io.BytesIO(raw),
-                  mode="r:*"
-              ) as data:
-                  members = data.getmembers()
-
-                  # Reject absolute paths and path traversal.
-                  for member in members:
-                      name = member.name
-                      if name.startswith("/"):
-                          raise ValueError(
-                              f"Absolute archive path: {name}"
-                          )
-
-                      if ".." in Path(name).parts:
-                          raise ValueError(
-                              f"Path traversal in archive: {name}"
-                          )
-
-                  data.extractall(
-                      path=destination,
-                      filter="data"
-                  )
-
-              return len(members)
-
           apk_files = sorted(artifact.rglob("*.apk"))
 
           if not apk_files:
@@ -395,17 +307,43 @@ jobs:
           apk_paths = {}
           parse_errors = []
 
-          for apk in apk_files:
+          for index, apk in enumerate(apk_files):
+              json_file = metadata_dir / f"{index:04d}.json"
+
+              result = subprocess.run(
+                  [
+                      sys.executable,
+                      str(parser),
+                      "--json",
+                      str(json_file),
+                      "--log",
+                      "ERROR",
+                      str(apk),
+                  ],
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+              )
+
+              if result.returncode != 0 or not json_file.exists():
+                  parse_errors.append({
+                      "apk": str(apk),
+                      "error": result.stdout[-3000:],
+                  })
+                  continue
+
               try:
-                  info = read_pkginfo(apk)
-                  name = info["pkgname"]
+                  data = json.loads(json_file.read_text())
+                  info = data["pkginfo"]
+
+                  name = info["name"]
 
                   packages[name] = info
                   apk_paths[name] = apk
 
               except Exception as exc:
                   parse_errors.append({
-                      "file": str(apk),
+                      "apk": str(apk),
                       "error": str(exc),
                   })
 
@@ -414,18 +352,19 @@ jobs:
                   "ERROR: No APK package metadata could be parsed"
               )
 
-          providers = {}
-
-          def dependency_name(value):
-              value = value.strip()
+          def dep_name(value):
+              value = str(value).strip()
               value = re.sub(r"^[!]", "", value)
               return re.split(r"[<>=~]", value, 1)[0].strip()
+
+          providers = {}
 
           for name, info in packages.items():
               providers.setdefault(name, set()).add(name)
 
-              for value in info.get("provides", []):
-                  provided = dependency_name(value)
+              for provide in info.get("provides", []):
+                  provided = dep_name(provide)
+
                   if provided:
                       providers.setdefault(
                           provided, set()
@@ -434,7 +373,7 @@ jobs:
           selected = set()
           missing = set()
           unresolved = []
-          queue = list(sorted(required_roots | optional_roots))
+          queue = list(sorted(required | optional))
 
           while queue:
               name = queue.pop()
@@ -447,12 +386,10 @@ jobs:
               info = packages.get(name)
 
               if info is None:
-                  if name in required_roots:
-                      missing.add(name)
                   continue
 
               for dependency in info.get("depends", []):
-                  wanted = dependency_name(dependency)
+                  wanted = dep_name(dependency)
 
                   if not wanted:
                       continue
@@ -476,7 +413,7 @@ jobs:
           for name, info in sorted(packages.items()):
               inventory.append({
                   "name": name,
-                  "version": info.get("pkgver", ""),
+                  "version": info.get("version", ""),
                   "arch": info.get("arch", ""),
                   "depends": info.get("depends", []),
                   "provides": info.get("provides", []),
@@ -489,20 +426,15 @@ jobs:
 
           (reports / "apk-dependency-closure.json").write_text(
               json.dumps({
-                  "required_roots": sorted(required_roots),
-                  "optional_roots": sorted(optional_roots),
+                  "required_roots": sorted(required),
+                  "optional_roots": sorted(optional),
                   "selected_packages": sorted(selected),
-                  "missing_required_packages": sorted(
-                      required_roots - set(packages)
-                  ),
                   "missing_dependencies": sorted(missing),
                   "unresolved_dependencies": unresolved,
               }, indent=2)
           )
 
-          with open(
-              reports / "apk-inventory.tsv", "w"
-          ) as f:
+          with open(reports / "apk-inventory.tsv", "w") as f:
               f.write("name\tversion\tarch\tapk\n")
 
               for item in inventory:
@@ -513,54 +445,17 @@ jobs:
                       f'{item["apk"]}\n'
                   )
 
-          extraction_results = []
-          extraction_errors = []
-
-          for name in sorted(selected):
-              apk = apk_paths.get(name)
-
-              if apk is None:
-                  continue
-
-              destination = extracted_root / name
-
-              try:
-                  count = extract_payload(apk, destination)
-
-                  extraction_results.append({
-                      "name": name,
-                      "apk": str(apk),
-                      "files_and_entries": count,
-                      "directory": str(destination),
-                  })
-
-              except Exception as exc:
-                  extraction_errors.append({
-                      "name": name,
-                      "apk": str(apk),
-                      "error": str(exc),
-                  })
-
-          (reports / "apk-extraction.json").write_text(
-              json.dumps({
-                  "extracted": extraction_results,
-                  "errors": extraction_errors,
-              }, indent=2)
-          )
-
           summary = {
               "apk_files_found": len(apk_files),
               "packages_parsed": len(packages),
               "metadata_parse_errors": parse_errors,
-              "required_roots": sorted(required_roots),
-              "missing_required_roots": sorted(
-                  required_roots - set(packages)
+              "required_packages": sorted(required),
+              "missing_required_packages": sorted(
+                  required - set(packages)
               ),
               "dependency_closure_size": len(selected),
               "missing_dependencies": sorted(missing),
               "unresolved_dependencies": unresolved,
-              "payloads_extracted": len(extraction_results),
-              "payload_extraction_errors": extraction_errors,
           }
 
           (reports / "apk-summary.json").write_text(
@@ -569,21 +464,128 @@ jobs:
 
           print(json.dumps(summary, indent=2))
 
-          missing_roots = required_roots - set(packages)
+          missing_roots = required - set(packages)
 
           if missing_roots:
               raise SystemExit(
                   "ERROR: Required packages missing: "
                   + ", ".join(sorted(missing_roots))
               )
+          PY
 
-          if extraction_errors:
-              raise SystemExit(
-                  "ERROR: One or more APK payloads failed to extract"
+      - name: Extract selected APK package payloads
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          parser = Path("tools/adumpk.py")
+          reports = Path("reports")
+          output = Path("apk-extracted")
+
+          summary = json.loads(
+              (reports / "apk-dependency-closure.json").read_text()
+          )
+
+          packages = json.loads(
+              (reports / "apk-inventory.json").read_text()
+          )
+
+          by_name = {
+              item["name"]: item["apk"]
+              for item in packages
+          }
+
+          output.mkdir(exist_ok=True)
+
+          extracted = []
+          errors = []
+
+          for name in summary["selected_packages"]:
+              apk = by_name.get(name)
+
+              if not apk:
+                  continue
+
+              tar_file = output / f"{name}.tar"
+              json_file = output / f"{name}.json"
+
+              result = subprocess.run(
+                  [
+                      sys.executable,
+                      str(parser),
+                      "--json",
+                      str(json_file),
+                      "--tar",
+                      str(tar_file),
+                      "--log",
+                      "ERROR",
+                      apk,
+                  ],
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
               )
 
-          if not extraction_results:
+              if result.returncode != 0 or not tar_file.exists():
+                  errors.append({
+                      "package": name,
+                      "error": result.stdout[-3000:],
+                  })
+                  continue
+
+              destination = output / name
+              destination.mkdir(exist_ok=True)
+
+              try:
+                  subprocess.run(
+                      [
+                          "tar",
+                          "--extract",
+                          "--file",
+                          str(tar_file),
+                          "--directory",
+                          str(destination),
+                          "--no-same-owner",
+                      ],
+                      check=True,
+                  )
+
+                  extracted.append({
+                      "package": name,
+                      "tar": str(tar_file),
+                      "directory": str(destination),
+                  })
+
+              except Exception as exc:
+                  errors.append({
+                      "package": name,
+                      "error": str(exc),
+                  })
+
+          result = {
+              "extracted_count": len(extracted),
+              "extracted": extracted,
+              "errors": errors,
+          }
+
+          (reports / "apk-extraction.json").write_text(
+              json.dumps(result, indent=2)
+          )
+
+          print(json.dumps(result, indent=2))
+
+          if not extracted:
               raise SystemExit("ERROR: No APK payloads extracted")
+
+          if errors:
+              raise SystemExit(
+                  "ERROR: Some APK payloads failed to extract"
+              )
           PY
 
       - name: Compare APK payloads with extracted rootfs
@@ -604,6 +606,9 @@ jobs:
 
           for package_dir in sorted(extracted.iterdir()):
               if not package_dir.is_dir():
+                  continue
+
+              if package_dir.name.endswith(".tar"):
                   continue
 
               for item in sorted(package_dir.rglob("*")):
@@ -652,15 +657,15 @@ jobs:
           {
             echo "Build run ID: ${BUILD_RUN_ID:-unknown}"
             echo "Artifact: ${ARTIFACT_NAME:-unknown}"
-            echo "Audit time:"
             date -u
 
             echo
             echo "=== IMAGE ==="
 
             if [ -f sysupgrade-path.txt ]; then
-              cat sysupgrade-path.txt
-              sha256sum "$(cat sysupgrade-path.txt)"
+              IMAGE="$(cat sysupgrade-path.txt)"
+              echo "$IMAGE"
+              sha256sum "$IMAGE"
             else
               echo "Image not downloaded"
             fi
@@ -682,11 +687,6 @@ jobs:
             else
               echo "Not extracted"
             fi
-
-            echo
-            echo "=== APK COUNT ==="
-
-            find artifact -type f -name '*.apk' 2>/dev/null | wc -l
 
             echo
             echo "=== APK SUMMARY ==="
