@@ -149,7 +149,13 @@ jobs:
           echo "RootFS extracted successfully"
 
           sudo du -sh rootfs
-          sudo find rootfs -maxdepth 2 -type d | sort \
+
+          sudo chown -R "$(id -u):$(id -g)" rootfs
+          sudo chmod -R u+rwX rootfs
+
+          echo "RootFS ownership and read permissions prepared"
+
+          find rootfs -maxdepth 2 -type d | sort \
             > rootfs-directories.txt
 
       - name: Inventory init scripts and UCI configuration
