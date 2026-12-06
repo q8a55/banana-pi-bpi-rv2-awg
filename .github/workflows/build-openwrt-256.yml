@@ -1,3 +1,4 @@
+
 name: Build OpenWrt 25.12.6 - Banana Pi BPI-RV2
 
 on:
@@ -67,6 +68,7 @@ jobs:
 
       - name: Checkout OpenWrt source
         run: |
+          set -e
           git init openwrt
           cd openwrt
           git remote add origin https://github.com/openwrt/openwrt.git
@@ -75,87 +77,115 @@ jobs:
 
           test "$(git rev-parse HEAD)" = "$OPENWRT_COMMIT"
 
-          echo "OpenWrt commit:"
-          git rev-parse HEAD
+          echo "OpenWrt:"
+          git log -1 --oneline
 
       - name: Checkout QModem source
         run: |
+          set -e
           git clone https://github.com/FUjr/QModem.git qmodem-src
           cd qmodem-src
           git checkout --detach "$QMODEM_COMMIT"
 
           test "$(git rev-parse HEAD)" = "$QMODEM_COMMIT"
 
-          echo "QModem commit:"
-          git rev-parse HEAD
+          echo "QModem:"
+          git log -1 --oneline
 
-      - name: Checkout AmneziaWG feed
+      - name: Checkout AmneziaWG source
         run: |
+          set -e
           git clone https://github.com/2Grey/awg-openwrt.git awg-src
           cd awg-src
           git checkout --detach "$AWG_COMMIT"
 
           test "$(git rev-parse HEAD)" = "$AWG_COMMIT"
 
-          echo "AWG commit:"
-          git rev-parse HEAD
+          echo "AmneziaWG:"
+          git log -1 --oneline
 
-      - name: Integrate local package feeds
+      - name: Prepare external local feeds
         run: |
-          set -e
+          set -euo pipefail
 
-          cd openwrt
+          QMODEM_ROOT="$GITHUB_WORKSPACE/qmodem-src"
+          AWG_ROOT="$GITHUB_WORKSPACE/awg-src"
 
-          mkdir -p feeds/qmodem
-          mkdir -p feeds/awg
+          mkdir -p "$GITHUB_WORKSPACE/local-feeds/qmodem"
+          mkdir -p "$GITHUB_WORKSPACE/local-feeds/awg"
 
-          QMODEM_ROOT="$(realpath ../qmodem-src)"
-          AWG_ROOT="$(realpath ../awg-src)"
+          QMODEM_FEED="$GITHUB_WORKSPACE/local-feeds/qmodem"
+          AWG_FEED="$GITHUB_WORKSPACE/local-feeds/awg"
+
+          cp "$QMODEM_ROOT/version.mk" \
+            "$GITHUB_WORKSPACE/local-feeds/qmodem-version.mk"
 
           for base in application driver luci; do
-            find "$QMODEM_ROOT/$base" \
-              -mindepth 2 \
-              -maxdepth 2 \
-              -type f \
-              -name Makefile \
-              -printf '%h\n' |
-            while read -r package_dir; do
+            while IFS= read -r package_dir; do
               package_name="$(basename "$package_dir")"
 
-              if [ -e "feeds/qmodem/$package_name" ]; then
+              if [ -e "$QMODEM_FEED/$package_name" ]; then
                 echo "Duplicate QModem package: $package_name"
                 exit 1
               fi
 
-              ln -s "$package_dir" "feeds/qmodem/$package_name"
-            done
+              cp -a "$package_dir" "$QMODEM_FEED/$package_name"
+
+              find "$QMODEM_FEED/$package_name" \
+                -maxdepth 1 -name Makefile -type f \
+                -exec sed -i \
+                's|include ../../version.mk|include $(TOPDIR)/local-feeds/qmodem-version.mk|' \
+                {} \;
+
+            done < <(
+              find "$QMODEM_ROOT/$base" \
+                -mindepth 2 \
+                -maxdepth 2 \
+                -type f \
+                -name Makefile \
+                -printf '%h\n'
+            )
           done
 
-          ln -s "$QMODEM_ROOT/version.mk" feeds/version.mk
+          for package in \
+            kmod-amneziawg \
+            amneziawg-tools \
+            luci-proto-amneziawg
+          do
+            cp -a "$AWG_ROOT/$package" "$AWG_FEED/$package"
+          done
 
-          ln -s "$AWG_ROOT/kmod-amneziawg" \
-            feeds/awg/kmod-amneziawg
+          echo "QModem feed contents:"
+          find "$QMODEM_FEED" -mindepth 1 -maxdepth 1 -type d
 
-          ln -s "$AWG_ROOT/amneziawg-tools" \
-            feeds/awg/amneziawg-tools
+          echo "AWG feed contents:"
+          find "$AWG_FEED" -mindepth 1 -maxdepth 1 -type d
 
-          ln -s "$AWG_ROOT/luci-proto-amneziawg" \
-            feeds/awg/luci-proto-amneziawg
+          test -f "$QMODEM_FEED/qmodem/Makefile"
+          test -f "$QMODEM_FEED/pcie_mhi/Makefile"
+          test -f "$QMODEM_FEED/qmodem_settings/Makefile"
+          test -f "$QMODEM_FEED/qmodem_smsd/Makefile"
+          test -f "$QMODEM_FEED/sms_forwarder_next/Makefile"
 
-          echo "src-link qmodem $PWD/feeds/qmodem" >> feeds.conf.default
-          echo "src-link awg $PWD/feeds/awg" >> feeds.conf.default
+          test -f "$AWG_FEED/kmod-amneziawg/Makefile"
+          test -f "$AWG_FEED/amneziawg-tools/Makefile"
+          test -f "$AWG_FEED/luci-proto-amneziawg/Makefile"
 
-          echo "QModem packages:"
-          find feeds/qmodem -mindepth 1 -maxdepth 1 -type l
-
-          echo "AWG packages:"
-          find feeds/awg -mindepth 1 -maxdepth 1 -type l
-
-      - name: Update package feeds
+      - name: Register and update package feeds
         run: |
+          set -euo pipefail
+
           cd openwrt
 
+          echo "src-link qmodem $GITHUB_WORKSPACE/local-feeds/qmodem" \
+            >> feeds.conf.default
+
+          echo "src-link awg $GITHUB_WORKSPACE/local-feeds/awg" \
+            >> feeds.conf.default
+
           ./scripts/feeds update -a
+
+          echo "Installing QModem packages"
 
           ./scripts/feeds install -p qmodem \
             pcie_mhi \
@@ -170,16 +200,50 @@ jobs:
             quectel-CM-5G-M \
             libqmodem-sms
 
+          echo "Installing QModem LuCI"
+
           ./scripts/feeds install -p qmodem \
             luci-app-qmodem-next
+
+          echo "Installing AmneziaWG packages"
 
           ./scripts/feeds install -p awg \
             kmod-amneziawg \
             amneziawg-tools \
             luci-proto-amneziawg
 
+          echo "Feed installation completed"
+
+      - name: Verify package registration
+        run: |
+          set -euo pipefail
+
+          cd openwrt
+
+          required_files=(
+            package/feeds/qmodem/pcie_mhi/Makefile
+            package/feeds/qmodem/qmodem/Makefile
+            package/feeds/qmodem/qmodem_settings/Makefile
+            package/feeds/qmodem/qmodem_smsd/Makefile
+            package/feeds/qmodem/sms_forwarder_next/Makefile
+            package/feeds/qmodem/luci-app-qmodem-next/Makefile
+            package/feeds/awg/kmod-amneziawg/Makefile
+            package/feeds/awg/amneziawg-tools/Makefile
+            package/feeds/awg/luci-proto-amneziawg/Makefile
+          )
+
+          for file in "${required_files[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "ERROR: Package was not registered: $file"
+              exit 1
+            fi
+            echo "OK: $file"
+          done
+
       - name: Configure Banana Pi BPI-RV2 NAND
         run: |
+          set -euo pipefail
+
           cd openwrt
 
           cat > .config <<'EOF'
@@ -190,7 +254,7 @@ jobs:
           CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-base=y
 
-          CONFIG_PACKAGE_pcie_mhi=y
+          CONFIG_PACKAGE_kmod-pcie_mhi=y
           CONFIG_PACKAGE_qmodem=y
           CONFIG_PACKAGE_qmodem-settings=y
           CONFIG_PACKAGE_qmodem-smsd=y
@@ -214,20 +278,68 @@ jobs:
           grep -E '^CONFIG_TARGET_(siflower|DEVICE_siflower)' .config
 
           echo "Selected modem and AWG packages:"
-          grep -E 'CONFIG_PACKAGE_(pcie_mhi|qmodem|sms-forwarder|luci-app-qmodem|kmod-amneziawg|amneziawg-tools|luci-proto-amneziawg)' .config
+          grep -E \
+            '^CONFIG_PACKAGE_(kmod-pcie_mhi|qmodem|qmodem-settings|qmodem-smsd|sms-forwarder-next|luci-app-qmodem-next|kmod-amneziawg|amneziawg-tools|luci-proto-amneziawg)=' \
+            .config
 
-          test "$(grep -c '^CONFIG_TARGET_DEVICE_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand=y' .config)" -eq 1
+          required_config=(
+            CONFIG_TARGET_DEVICE_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand
+            CONFIG_PACKAGE_kmod-pcie_mhi
+            CONFIG_PACKAGE_qmodem
+            CONFIG_PACKAGE_kmod-amneziawg
+            CONFIG_PACKAGE_amneziawg-tools
+          )
+
+          for symbol in "${required_config[@]}"; do
+            if ! grep -q "^${symbol}=y$" .config; then
+              echo "ERROR: Required configuration missing: $symbol"
+              exit 1
+            fi
+          done
 
       - name: Download sources
         run: |
+          set -euo pipefail
           cd openwrt
           make download -j2
 
       - name: Build firmware
         run: |
-          set -o pipefail
+          set -euo pipefail
           cd openwrt
-          make -j2 V=s 2>&1 | tee ../build.log
+          make -j2 V=s 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verify firmware and kernel modules
+        run: |
+          set -euo pipefail
+
+          cd openwrt
+
+          IMAGE_DIR="bin/targets/siflower/sf21"
+
+          if [ ! -d "$IMAGE_DIR" ]; then
+            echo "ERROR: Target image directory not found"
+            exit 1
+          fi
+
+          echo "Generated target files:"
+          find "$IMAGE_DIR" -maxdepth 1 -type f -print
+
+          if ! find "$IMAGE_DIR" -maxdepth 1 -type f \
+            -name '*bananapi*bpi-rv2*nand*' | grep -q .; then
+            echo "ERROR: Expected Banana Pi NAND image not found"
+            exit 1
+          fi
+
+          echo "Kernel modules:"
+          find build_dir -type f \
+            \( -name 'pcie_mhi.ko' -o -name 'amneziawg.ko' \) \
+            -print
+
+          find build_dir -type f \
+            -name 'pcie_mhi.ko' | grep -q .
+          find build_dir -type f \
+            -name 'amneziawg.ko' | grep -q .
 
       - name: Collect build report
         if: always()
@@ -250,8 +362,10 @@ jobs:
           } > reports/build-info.txt
 
           if [ -f openwrt/.config ]; then
-            grep -E '^CONFIG_TARGET_|^CONFIG_PACKAGE_(pcie_mhi|qmodem|sms-forwarder|luci-app-qmodem|kmod-amneziawg|amneziawg-tools|luci-proto-amneziawg)' \
-              openwrt/.config > reports/selected-config.txt || true
+            grep -E \
+              '^CONFIG_TARGET_|^CONFIG_PACKAGE_(kmod-pcie_mhi|qmodem|qmodem-settings|qmodem-smsd|sms-forwarder-next|luci-app-qmodem-next|kmod-amneziawg|amneziawg-tools|luci-proto-amneziawg)' \
+              openwrt/.config \
+              > reports/selected-config.txt || true
           fi
 
           if [ -d openwrt/bin/targets/siflower/sf21 ]; then
@@ -265,8 +379,7 @@ jobs:
           fi
 
           if [ -d openwrt/bin/packages ]; then
-            find openwrt/bin/packages \
-              -type f \
+            find openwrt/bin/packages -type f \
               \( -name '*pcie_mhi*' \
               -o -name '*qmodem*' \
               -o -name '*amneziawg*' \
@@ -274,16 +387,21 @@ jobs:
               > reports/modem-awg-packages.txt
           fi
 
-          find openwrt/build_dir \
-            -name '.vermagic' \
-            -type f \
+          find openwrt/build_dir -name '.vermagic' -type f \
             -exec sh -c 'echo "### $1"; cat "$1"' _ {} \; \
             > reports/kernel-vermagic.txt 2>/dev/null || true
 
-          find openwrt/build_dir \
-            -name 'pcie_mhi.ko' \
-            -o -name 'amneziawg.ko' \
+          find openwrt/build_dir -type f \
+            \( -name 'pcie_mhi.ko' -o -name 'amneziawg.ko' \) \
             > reports/kernel-modules.txt 2>/dev/null || true
+
+          {
+            echo "QModem source:"
+            git -C qmodem-src rev-parse HEAD 2>/dev/null || true
+            echo
+            echo "AWG source:"
+            git -C awg-src rev-parse HEAD 2>/dev/null || true
+          } > reports/source-commits.txt
 
       - name: Upload firmware and packages
         if: always()
