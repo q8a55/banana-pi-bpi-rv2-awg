@@ -27,6 +27,7 @@ jobs:
     env:
       BUILD_RUN_ID: ${{ inputs.run_id }}
       ARTIFACT_NAME: banana-pi-openwrt-25.12.6
+      ADUMPK_COMMIT: bb46321f5dd77148868a17c1e183bcfbceaad34e
 
     steps:
       - name: Install extraction tools
@@ -44,7 +45,7 @@ jobs:
             jq \
             unzip
 
-          unsquashfs -version || true
+          unsquashfs -version
           python3 --version
 
       - name: Download original build artifact
@@ -98,6 +99,7 @@ jobs:
 
               while True:
                   chunk = f.read(1024 * 1024)
+
                   if not chunk:
                       break
 
@@ -166,6 +168,7 @@ jobs:
 
           {
             echo "=== INIT SCRIPTS ==="
+
             if [ -d rootfs/etc/init.d ]; then
               find rootfs/etc/init.d -maxdepth 1 \
                 -type f -printf '%f\n' | sort
@@ -173,6 +176,7 @@ jobs:
 
             echo
             echo "=== RC.D LINKS ==="
+
             if [ -d rootfs/etc/rc.d ]; then
               find rootfs/etc/rc.d -maxdepth 1 \
                 -printf '%f -> %l\n' | sort
@@ -180,6 +184,7 @@ jobs:
 
             echo
             echo "=== UCI CONFIG FILES ==="
+
             if [ -d rootfs/etc/config ]; then
               find rootfs/etc/config -maxdepth 1 \
                 -type f -printf '%f\n' | sort
@@ -256,103 +261,116 @@ jobs:
               2>/dev/null || true
           } > reports/awg-files.txt
 
-      - name: Inspect APK packages and dependencies
+      - name: Install pinned ADB APK parser
+        run: |
+          set -euo pipefail
+
+          mkdir -p tools
+
+          curl -fL \
+            "https://raw.githubusercontent.com/7Ji/adumpk/${ADUMPK_COMMIT}/adumpk.py" \
+            -o tools/adumpk.py
+
+          echo "Parser commit: $ADUMPK_COMMIT"
+
+          python3 tools/adumpk.py --help
+
+          sha256sum tools/adumpk.py \
+            > reports/adumpk-parser-sha256.txt
+
+      - name: Parse APK v3 metadata and dependencies
         run: |
           set -euo pipefail
 
           python3 <<'PY'
-          import re
-          import tarfile
-          import io
           import json
+          import re
+          import subprocess
+          import sys
           from pathlib import Path
 
           artifact = Path("artifact")
           reports = Path("reports")
+          parser = Path("tools/adumpk.py")
+
+          meta_dir = Path("apk-metadata")
+          meta_dir.mkdir(exist_ok=True)
           reports.mkdir(exist_ok=True)
 
-          apk_files = list(artifact.rglob("*.apk"))
+          apk_files = sorted(artifact.rglob("*.apk"))
 
           if not apk_files:
               raise SystemExit("ERROR: No APK packages found")
 
-          def read_apk(path):
-              result = {
-                  "file": str(path),
-                  "name": None,
-                  "version": None,
-                  "depends": [],
-                  "files": [],
-                  "error": None,
-              }
+          records = []
+          parse_errors = []
+
+          for index, apk in enumerate(apk_files):
+              json_path = meta_dir / f"{index:04d}.json"
+
+              result = subprocess.run(
+                  [
+                      sys.executable,
+                      str(parser),
+                      str(apk),
+                      "--json",
+                      str(json_path),
+                      "--log",
+                      "ERROR",
+                  ],
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+              )
+
+              if result.returncode != 0 or not json_path.exists():
+                  parse_errors.append({
+                      "file": str(apk),
+                      "error": result.stdout[-3000:],
+                  })
+                  continue
 
               try:
-                  with tarfile.open(path, "r:*") as outer:
-                      members = outer.getmembers()
+                  data = json.loads(json_path.read_text())
+                  info = data["pkginfo"]
 
-                      pkginfo = next(
-                          (m for m in members if m.name.endswith(".PKGINFO")),
-                          None
-                      )
-
-                      if pkginfo:
-                          content = outer.extractfile(pkginfo).read().decode(
-                              "utf-8", "replace"
-                          )
-
-                          for line in content.splitlines():
-                              if line.startswith("pkgname = "):
-                                  result["name"] = line.split(" = ", 1)[1]
-                              elif line.startswith("pkgver = "):
-                                  result["version"] = line.split(" = ", 1)[1]
-                              elif line.startswith("depend = "):
-                                  result["depends"].append(
-                                      line.split(" = ", 1)[1]
-                                  )
-
-                      data_member = next(
-                          (
-                              m for m in members
-                              if m.name in ("data.tar.gz", "data.tar.xz",
-                                            "data.tar.zst", "data.tar")
-                          ),
-                          None
-                      )
-
-                      if data_member:
-                          raw = outer.extractfile(data_member).read()
-
-                          if data_member.name.endswith(".gz"):
-                              mode = "r:gz"
-                          elif data_member.name.endswith(".xz"):
-                              mode = "r:xz"
-                          elif data_member.name.endswith(".zst"):
-                              result["error"] = (
-                                  "zstd data archive requires separate decoder"
-                              )
-                          else:
-                              mode = "r:"
-
-                          if not result["error"]:
-                              with tarfile.open(
-                                  fileobj=io.BytesIO(raw),
-                                  mode=mode
-                              ) as inner:
-                                  result["files"] = [
-                                      m.name for m in inner.getmembers()
-                                  ]
-
+                  records.append({
+                      "name": info["name"],
+                      "version": info["version"],
+                      "arch": info.get("arch", ""),
+                      "depends": info.get("depends", []),
+                      "provides": info.get("provides", []),
+                      "file": str(apk),
+                      "json": str(json_path),
+                  })
               except Exception as exc:
-                  result["error"] = str(exc)
-
-              return result
-
-          records = [read_apk(p) for p in apk_files]
+                  parse_errors.append({
+                      "file": str(apk),
+                      "error": str(exc),
+                  })
 
           by_name = {}
+
           for record in records:
-              if record["name"]:
-                  by_name[record["name"]] = record
+              by_name[record["name"]] = record
+
+          providers = {}
+
+          def dep_name(value):
+              value = str(value).strip()
+              value = re.sub(r"^[!]", "", value)
+              value = re.split(r"[<>=~]", value, 1)[0]
+              return value.strip()
+
+          for record in records:
+              providers.setdefault(record["name"], []).append(record["name"])
+
+              for provide in record["provides"]:
+                  provided = dep_name(provide)
+                  if provided:
+                      providers.setdefault(provided, []).append(
+                          record["name"]
+                      )
 
           roots = {
               "qmodem",
@@ -366,7 +384,6 @@ jobs:
               "ubus-at-daemon",
               "quectel-CM-5G-M",
               "modem_scan",
-              "pcie_mhi",
               "kmod-pcie_mhi",
               "kmod-amneziawg",
               "amneziawg-tools",
@@ -376,120 +393,280 @@ jobs:
 
           selected = set()
           missing = set()
-          queue = list(roots)
+          unresolved = []
+          queue = list(sorted(roots))
 
           while queue:
               name = queue.pop()
+
               if name in selected:
                   continue
 
               selected.add(name)
 
               record = by_name.get(name)
+
               if not record:
                   missing.add(name)
                   continue
 
-              for dep in record["depends"]:
-                  dep_name = re.split(r"[<>=~]", dep, 1)[0].strip()
-                  if dep_name and dep_name not in selected:
-                      if dep_name in by_name:
-                          queue.append(dep_name)
+              for dependency in record["depends"]:
+                  wanted = dep_name(dependency)
+
+                  if not wanted:
+                      continue
+
+                  candidates = providers.get(wanted, [])
+
+                  if not candidates:
+                      missing.add(wanted)
+                      unresolved.append({
+                          "package": name,
+                          "dependency": dependency,
+                      })
+                      continue
+
+                  for candidate in candidates:
+                      if candidate not in selected:
+                          queue.append(candidate)
 
           with open(reports / "apk-inventory.tsv", "w") as f:
-              f.write("name\tversion\tfile\tfile_count\terror\n")
-              for r in sorted(records, key=lambda x: x["name"] or x["file"]):
+              f.write(
+                  "name\tversion\tarch\tdependency_count\tfile\n"
+              )
+
+              for record in sorted(records, key=lambda x: x["name"]):
                   f.write(
-                      f'{r["name"] or ""}\t{r["version"] or ""}\t'
-                      f'{r["file"]}\t{len(r["files"])}\t'
-                      f'{r["error"] or ""}\n'
+                      f'{record["name"]}\t'
+                      f'{record["version"]}\t'
+                      f'{record["arch"]}\t'
+                      f'{len(record["depends"])}\t'
+                      f'{record["file"]}\n'
                   )
 
           with open(reports / "apk-dependencies.txt", "w") as f:
               for name in sorted(selected):
-                  r = by_name.get(name)
-                  if not r:
-                      f.write(f"{name}: NOT FOUND IN ARTIFACT\n")
+                  record = by_name.get(name)
+
+                  if not record:
+                      f.write(f"{name}: NOT FOUND\n")
                       continue
+
                   f.write(
-                      f'{name} {r["version"]}\n'
-                      f'  APK: {r["file"]}\n'
+                      f'{record["name"]} {record["version"]}\n'
+                      f'  APK: {record["file"]}\n'
                   )
-                  for dep in r["depends"]:
-                      f.write(f"  depends: {dep}\n")
 
-              f.write("\n=== MISSING ROOT OR TRANSITIVE PACKAGES ===\n")
-              for name in sorted(missing):
-                  f.write(name + "\n")
+                  for dependency in record["depends"]:
+                      f.write(f"  depends: {dependency}\n")
 
-          interesting = []
-          for name in sorted(roots):
-              r = by_name.get(name)
-              if not r:
-                  continue
-              for item in r["files"]:
-                  if (
-                      item.startswith("etc/init.d/")
-                      or item.startswith("etc/config/")
-                      or item.endswith(".ko")
-                      or "/modules/" in item
-                      or "qmodem" in item.lower()
-                      or "quectel" in item.lower()
-                  ):
-                      interesting.append((name, item))
+                  for provide in record["provides"]:
+                      f.write(f"  provides: {provide}\n")
 
-          with open(reports / "apk-interesting-files.txt", "w") as f:
-              for name, item in interesting:
-                  f.write(f"{name}\t/{item}\n")
+              f.write("\n=== MISSING DEPENDENCIES ===\n")
+
+              for item in unresolved:
+                  f.write(
+                      f'{item["package"]}: {item["dependency"]}\n'
+                  )
+
+          summary = {
+              "apk_count": len(apk_files),
+              "packages_parsed": len(records),
+              "parse_errors": parse_errors,
+              "root_packages": sorted(roots),
+              "selected_dependency_closure": sorted(selected),
+              "missing_packages": sorted(missing),
+              "unresolved_dependencies": unresolved,
+          }
 
           with open(reports / "apk-summary.json", "w") as f:
-              json.dump({
-                  "apk_count": len(records),
-                  "packages_with_metadata": len(by_name),
-                  "root_packages": sorted(roots),
-                  "selected_dependency_closure": sorted(selected),
-                  "missing_packages": sorted(missing),
-                  "packages_with_errors": [
-                      r["name"] or r["file"]
-                      for r in records if r["error"]
-                  ],
-              }, f, indent=2)
+              json.dump(summary, f, indent=2)
 
           print("APK files:", len(apk_files))
-          print("Packages with metadata:", len(by_name))
+          print("Successfully parsed:", len(records))
+          print("Parse errors:", len(parse_errors))
           print("Selected dependency closure:", len(selected))
-          print("Missing selected packages:", len(missing))
-          print("Packages with extraction errors:",
-                sum(bool(r["error"]) for r in records))
+          print("Missing dependencies:", len(unresolved))
+
+          if len(records) == 0:
+              raise SystemExit("ERROR: No APK metadata was parsed")
+
+          if parse_errors:
+              print("WARNING: Some APK files could not be parsed")
+
+          required_roots = {
+              "qmodem",
+              "qmodem-settings",
+              "qmodem-smsd",
+              "kmod-pcie_mhi",
+              "kmod-amneziawg",
+              "amneziawg-tools",
+              "luci-app-qmodem-next",
+              "luci-proto-amneziawg",
+          }
+
+          missing_roots = required_roots - set(by_name)
+
+          if missing_roots:
+              raise SystemExit(
+                  "ERROR: Required packages missing: "
+                  + ", ".join(sorted(missing_roots))
+              )
           PY
 
-      - name: Compare package files with extracted rootfs
+      - name: Extract selected APK package payloads
         run: |
           set -euo pipefail
 
           python3 <<'PY'
+          import json
+          import subprocess
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          parser = Path("tools/adumpk.py")
+          summary = json.loads(
+              Path("reports/apk-summary.json").read_text()
+          )
+
+          records = {}
+          for path in Path("apk-metadata").glob("*.json"):
+              data = json.loads(path.read_text())
+              info = data["pkginfo"]
+              records[info["name"]] = info
+
+          apk_by_name = {}
+
+          for apk in Path("artifact").rglob("*.apk"):
+              stem = apk.name.rsplit("-", 1)[0]
+              for name in records:
+                  if apk.name.startswith(name + "-"):
+                      apk_by_name[name] = apk
+
+          selected = set(summary["selected_dependency_closure"])
+          out = Path("apk-extracted")
+          out.mkdir(exist_ok=True)
+
+          extracted = []
+          errors = []
+
+          for name in sorted(selected):
+              apk = apk_by_name.get(name)
+
+              if apk is None:
+                  errors.append(f"{name}: APK file not found")
+                  continue
+
+              tar_path = out / f"{name}.tar"
+              json_path = out / f"{name}.json"
+
+              result = subprocess.run(
+                  [
+                      sys.executable,
+                      str(parser),
+                      str(apk),
+                      "--json",
+                      str(json_path),
+                      "--tar",
+                      str(tar_path),
+                      "--log",
+                      "ERROR",
+                  ],
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+              )
+
+              if result.returncode != 0 or not tar_path.exists():
+                  errors.append(f"{name}: {result.stdout[-2000:]}")
+                  continue
+
+              destination = out / name
+              destination.mkdir(exist_ok=True)
+
+              try:
+                  with tarfile.open(tar_path, "r:") as archive:
+                      members = archive.getmembers()
+                      archive.extractall(
+                          path=destination,
+                          filter="data"
+                      )
+
+                  extracted.append({
+                      "name": name,
+                      "file_count": len(members),
+                      "directory": str(destination),
+                  })
+
+              except Exception as exc:
+                  errors.append(f"{name}: extraction failed: {exc}")
+
+          Path("reports/apk-extracted-packages.json").write_text(
+              json.dumps({
+                  "extracted": extracted,
+                  "errors": errors,
+              }, indent=2)
+          )
+
+          print("Packages extracted:", len(extracted))
+          print("Extraction errors:", len(errors))
+
+          if errors:
+              for error in errors:
+                  print(error)
+
+          if not extracted:
+              raise SystemExit("ERROR: No APK payloads extracted")
+          PY
+
+      - name: Compare APK payloads with extracted rootfs
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import json
           from pathlib import Path
 
           rootfs = Path("rootfs")
-          report = Path("reports/apk-rootfs-comparison.txt")
+          extracted = Path("apk-extracted")
+          output = Path("reports/apk-rootfs-comparison.tsv")
 
-          lines = []
-          for line in Path("reports/apk-interesting-files.txt").read_text().splitlines():
-              if not line.strip():
+          lines = [
+              "status\tpackage\tpath"
+          ]
+
+          total = 0
+          missing = 0
+
+          for package_dir in sorted(extracted.iterdir()):
+              if not package_dir.is_dir():
                   continue
 
-              package, item = line.split("\t", 1)
-              relative = item.lstrip("/")
-              exists = (rootfs / relative).exists()
-              lines.append(
-                  f"{'PRESENT' if exists else 'MISSING'}\t{package}\t/{relative}"
-              )
+              for item in package_dir.rglob("*"):
+                  if item.is_dir():
+                      continue
 
-          report.write_text("\n".join(lines) + "\n")
+                  relative = item.relative_to(package_dir)
+                  target = rootfs / relative
+                  exists = target.exists() or target.is_symlink()
 
-          missing = [line for line in lines if line.startswith("MISSING\t")]
-          print("Interesting APK files:", len(lines))
-          print("Not found in rootfs:", len(missing))
+                  status = "PRESENT" if exists else "MISSING"
+
+                  lines.append(
+                      f"{status}\t{package_dir.name}\t/{relative}"
+                  )
+
+                  total += 1
+
+                  if not exists:
+                      missing += 1
+
+          output.write_text("\n".join(lines) + "\n")
+
+          print("Extracted package files:", total)
+          print("Files absent from rootfs:", missing)
           PY
 
       - name: Collect final audit report
@@ -504,18 +681,26 @@ jobs:
             echo "Artifact: $ARTIFACT_NAME"
             echo "Audit time:"
             date -u
+
             echo
             echo "Sysupgrade image:"
             cat sysupgrade-path.txt 2>/dev/null || true
+
             echo
             echo "SquashFS offset:"
             cat squashfs-offset.txt 2>/dev/null || true
+
             echo
             echo "RootFS size:"
             du -sh rootfs 2>/dev/null || true
+
+            echo
+            echo "APK count:"
+            find artifact -type f -name '*.apk' 2>/dev/null | wc -l
           } > reports/audit-info.txt
 
-          find reports -maxdepth 1 -type f -printf '%f %s bytes\n' \
+          find reports -maxdepth 1 -type f \
+            -printf '%f %s bytes\n' \
             | sort > reports/report-files.txt
 
           echo "Audit reports:"
@@ -529,5 +714,6 @@ jobs:
           path: |
             reports/
             rootfs-directories.txt
+            apk-extracted/
           if-no-files-found: warn
           retention-days: 14
