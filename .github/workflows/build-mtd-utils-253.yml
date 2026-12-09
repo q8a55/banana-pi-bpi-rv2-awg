@@ -18,37 +18,67 @@ jobs:
   build:
     name: Build nand-utils for Banana Pi BPI-RV2
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
 
     env:
-      OPENWRT_COMMIT: 6639b15f624e51eb574b187bdd3361ad28f5a88d
+      OPENWRT_COMMIT: 6639b15f624e51eb574b187bdd3361ad28f5a88
       ADUMPK_COMMIT: 8b2502314b06a41f497c4340639f923a1b670911
 
     steps:
       - name: Install build dependencies
         run: |
           set -euo pipefail
+
           sudo apt-get update
+
           sudo apt-get install -y \
-            build-essential clang flex bison g++ gawk gcc-multilib gettext \
-            git libelf-dev libncurses-dev libssl-dev python3 python3-dev \
-            python3-setuptools python3-pyelftools rsync swig time unzip \
-            wget zlib1g-dev file curl jq xsltproc zstd
+            build-essential \
+            clang \
+            flex \
+            bison \
+            g++ \
+            gawk \
+            gcc-multilib \
+            gettext \
+            git \
+            libelf-dev \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            python3-dev \
+            python3-setuptools \
+            python3-pyelftools \
+            rsync \
+            swig \
+            time \
+            unzip \
+            wget \
+            zlib1g-dev \
+            file \
+            curl \
+            jq \
+            xsltproc \
+            zstd
 
       - name: Checkout exact OpenWrt 25.12.3 source
         run: |
           set -euo pipefail
+
           git init openwrt
           cd openwrt
+
           git remote add origin https://github.com/openwrt/openwrt.git
           git fetch --depth 1 origin "$OPENWRT_COMMIT"
           git checkout --detach FETCH_HEAD
+
           test "$(git rev-parse HEAD)" = "$OPENWRT_COMMIT"
+
           git log -1 --oneline
 
       - name: Configure Banana Pi NAND target and nand-utils
         run: |
           set -euo pipefail
+
           cd openwrt
 
           cat > .config <<'EOF'
@@ -64,18 +94,44 @@ jobs:
           grep -E '^CONFIG_PACKAGE_nand-utils=y$' .config
 
           grep -n -A12 -B4 'Package/nand-utils/install' package/utils/mtd-utils/Makefile
-          grep -E '^(PKG_VERSION|PKG_RELEASE|PKG_SOURCE|PKG_HASH):=' package/utils/mtd-utils/Makefile
+
+          grep -E '^(PKG_VERSION|PKG_RELEASE|PKG_SOURCE|PKG_HASH):=' \
+            package/utils/mtd-utils/Makefile
 
       - name: Download package sources
         run: |
           set -euo pipefail
+
           cd openwrt
+
           make download -j2
+
+      - name: Build OpenWrt host tools
+        run: |
+          set -euo pipefail
+
+          cd openwrt
+
+          make tools/install -j2 V=s 2>&1 | tee "$GITHUB_WORKSPACE/tools-build.log"
+
+          test -x staging_dir/host/bin/sed
+
+          staging_dir/host/bin/sed --version
+
+      - name: Build OpenWrt toolchain
+        run: |
+          set -euo pipefail
+
+          cd openwrt
+
+          make toolchain/install -j2 V=s 2>&1 | tee "$GITHUB_WORKSPACE/toolchain-build.log"
 
       - name: Compile official nand-utils package
         run: |
           set -euo pipefail
+
           cd openwrt
+
           make package/utils/mtd-utils/compile V=s -j2 2>&1 | tee "$GITHUB_WORKSPACE/mtd-utils-build.log"
 
       - name: Locate and extract built APK
@@ -83,9 +139,10 @@ jobs:
           set -euo pipefail
 
           APK="$(find openwrt/bin/packages -type f -name 'nand-utils-*.apk' -print -quit)"
+
           if [ -z "$APK" ]; then
             echo "ERROR: nand-utils APK was not produced"
-            find openwrt/bin/packages -type f -maxdepth 5 -print || true
+            find openwrt/bin/packages -type f -print || true
             exit 1
           fi
 
@@ -102,8 +159,10 @@ jobs:
             --tar output/nand-utils.tar \
             --log ERROR "$APK"
 
-          tar --extract --file output/nand-utils.tar \
-            --directory output/root --no-same-owner
+          tar --extract \
+            --file output/nand-utils.tar \
+            --directory output/root \
+            --no-same-owner
 
           test -x output/root/usr/sbin/nanddump
           test -x output/root/usr/sbin/nandwrite
@@ -127,26 +186,32 @@ jobs:
 
             echo
             echo "=== SOURCE PACKAGE ==="
-            grep -E '^(PKG_NAME|PKG_VERSION|PKG_RELEASE|PKG_SOURCE|PKG_HASH):=' openwrt/package/utils/mtd-utils/Makefile
+
+            grep -E '^(PKG_NAME|PKG_VERSION|PKG_RELEASE|PKG_SOURCE|PKG_HASH):=' \
+              openwrt/package/utils/mtd-utils/Makefile
 
             echo
             echo "=== PACKAGE FILES ==="
+
             find output/root -type f -printf '%p %s bytes\n' | sort
 
             echo
             echo "=== ELF FILES ==="
-            file output/root/usr/sbin/nanddump output/root/usr/sbin/nandwrite
 
-            echo
-            echo "=== DYNAMIC DEPENDENCIES ==="
-            readelf -d output/root/usr/sbin/nanddump | grep NEEDED || true
+            file \
+              output/root/usr/sbin/nanddump \
+              output/root/usr/sbin/nandwrite \
+              output/root/usr/sbin/flash_erase \
+              output/root/usr/sbin/mtdinfo
 
             echo
             echo "=== NANDDUMP HELP ==="
+
             output/root/usr/sbin/nanddump --help 2>&1 || true
 
             echo
             echo "=== NANDWRITE HELP ==="
+
             output/root/usr/sbin/nandwrite --help 2>&1 || true
 
           } > output/report/build-report.txt
@@ -157,7 +222,9 @@ jobs:
           sha256sum output/package/*.apk \
             > output/report/apk-sha256.txt
 
-          sha256sum output/mtd-utils-Makefile output/adumpk.py \
+          sha256sum \
+            output/mtd-utils-Makefile \
+            output/adumpk.py \
             > output/report/source-tools-sha256.txt
 
           cat output/report/build-report.txt
