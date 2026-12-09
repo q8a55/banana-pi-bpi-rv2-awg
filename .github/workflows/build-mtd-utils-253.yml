@@ -90,7 +90,6 @@ jobs:
           set -euo pipefail
 
           cd openwrt
-
           make download -j2
 
       - name: Build OpenWrt host tools
@@ -103,7 +102,6 @@ jobs:
             2>&1 | tee "$GITHUB_WORKSPACE/tools-build.log"
 
           test -x staging_dir/host/bin/sed
-
           staging_dir/host/bin/sed --version
 
       - name: Build OpenWrt toolchain
@@ -124,26 +122,108 @@ jobs:
           make package/utils/mtd-utils/compile V=s -j2 \
             2>&1 | tee "$GITHUB_WORKSPACE/mtd-utils-build.log"
 
-      - name: Locate and extract built APK
+      - name: Locate APK by internal package metadata
         run: |
           set -euo pipefail
 
-          APK="$(find openwrt/bin/packages -type f \
-            -name 'nand-utils-*.apk' -print -quit)"
-
-          if [ -z "$APK" ]; then
-            echo "ERROR: nand-utils APK was not produced"
-            find openwrt/bin/packages -type f -print || true
-            exit 1
-          fi
-
-          mkdir -p tools output/package output/root
-
-          cp "$APK" output/package/
+          mkdir -p tools output/package output/root output/report
 
           curl -fL \
             "https://raw.githubusercontent.com/7Ji/adumpk/$ADUMPK_COMMIT/adumpk.py" \
             -o tools/adumpk.py
+
+          python3 <<'PY'
+          import json
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          root = Path("openwrt/bin/packages")
+          parser = Path("tools/adumpk.py")
+          output = Path("output/package")
+          report = Path("output/report")
+
+          apks = sorted(root.rglob("*.apk")) if root.exists() else []
+
+          print("APK files discovered:", len(apks))
+
+          inventory = []
+          selected = []
+
+          for index, apk in enumerate(apks):
+              metadata = Path("/tmp") / f"nand-utils-meta-{index}.json"
+
+              result = subprocess.run(
+                  [
+                      sys.executable,
+                      str(parser),
+                      "--json",
+                      str(metadata),
+                      "--log",
+                      "ERROR",
+                      str(apk),
+                  ],
+                  text=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+              )
+
+              if result.returncode != 0 or not metadata.exists():
+                  inventory.append({
+                      "file": str(apk),
+                      "metadata_error": result.stdout[-1000:],
+                  })
+                  continue
+
+              try:
+                  data = json.loads(metadata.read_text())
+                  info = data["pkginfo"]
+                  name = info.get("name", "")
+                  version = info.get("version", "")
+
+                  inventory.append({
+                      "file": str(apk),
+                      "name": name,
+                      "version": version,
+                  })
+
+                  print(f"{name} {version}: {apk}")
+
+                  if name == "nand-utils":
+                      selected.append(apk)
+
+              except Exception as exc:
+                  inventory.append({
+                      "file": str(apk),
+                      "metadata_error": str(exc),
+                  })
+
+          (report / "apk-inventory.json").write_text(
+              json.dumps(inventory, indent=2)
+          )
+
+          if len(selected) != 1:
+              print("ERROR: Expected exactly one nand-utils APK.")
+              print("Matching APK count:", len(selected))
+              print("All discovered APK files:")
+              for apk in apks:
+                  print(apk)
+
+              print("Relevant build files:")
+              for path in Path("openwrt").rglob("*nand*"):
+                  if path.is_file():
+                      print(path)
+
+              sys.exit(1)
+
+          shutil.copy2(selected[0], output / selected[0].name)
+
+          print("Selected package:", selected[0])
+          PY
+
+          APK="$(find output/package -type f -name '*.apk' -print -quit)"
+          test -n "$APK"
 
           python3 tools/adumpk.py \
             --json output/nand-utils.json \
@@ -168,8 +248,6 @@ jobs:
       - name: Verify binaries and collect reports
         run: |
           set -euo pipefail
-
-          mkdir -p output/report
 
           {
             echo "OpenWrt tag: $OPENWRT_TAG"
