@@ -1,0 +1,177 @@
+
+name: Build official OpenWrt 25.12.3 MTD NAND tools
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-mtd-utils-253.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: banana-pi-mtd-utils-253
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build nand-utils for Banana Pi BPI-RV2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    env:
+      OPENWRT_COMMIT: 6639b15f624e51eb574b187bdd3361ad28f5a88d
+      ADUMPK_COMMIT: 8b2502314b06a41f497c4340639f923a1b670911
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib gettext \
+            git libelf-dev libncurses-dev libssl-dev python3 python3-dev \
+            python3-setuptools python3-pyelftools rsync swig time unzip \
+            wget zlib1g-dev file curl jq xsltproc zstd
+
+      - name: Checkout exact OpenWrt 25.12.3 source
+        run: |
+          set -euo pipefail
+          git init openwrt
+          cd openwrt
+          git remote add origin https://github.com/openwrt/openwrt.git
+          git fetch --depth 1 origin "$OPENWRT_COMMIT"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$OPENWRT_COMMIT"
+          git log -1 --oneline
+
+      - name: Configure Banana Pi NAND target and nand-utils
+        run: |
+          set -euo pipefail
+          cd openwrt
+
+          cat > .config <<'EOF'
+          CONFIG_TARGET_siflower=y
+          CONFIG_TARGET_siflower_sf21=y
+          CONFIG_TARGET_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand=y
+          CONFIG_PACKAGE_nand-utils=y
+          EOF
+
+          make defconfig
+
+          grep -E '^CONFIG_TARGET_siflower_sf21_DEVICE_bananapi_bpi-rv2-nand=y$' .config
+          grep -E '^CONFIG_PACKAGE_nand-utils=y$' .config
+
+          grep -n -A12 -B4 'Package/nand-utils/install' package/utils/mtd-utils/Makefile
+          grep -E '^(PKG_VERSION|PKG_RELEASE|PKG_SOURCE|PKG_HASH):=' package/utils/mtd-utils/Makefile
+
+      - name: Download package sources
+        run: |
+          set -euo pipefail
+          cd openwrt
+          make download -j2
+
+      - name: Compile official nand-utils package
+        run: |
+          set -euo pipefail
+          cd openwrt
+          make package/utils/mtd-utils/compile V=s -j2 2>&1 | tee "$GITHUB_WORKSPACE/mtd-utils-build.log"
+
+      - name: Locate and extract built APK
+        run: |
+          set -euo pipefail
+
+          APK="$(find openwrt/bin/packages -type f -name 'nand-utils-*.apk' -print -quit)"
+          if [ -z "$APK" ]; then
+            echo "ERROR: nand-utils APK was not produced"
+            find openwrt/bin/packages -type f -maxdepth 5 -print || true
+            exit 1
+          fi
+
+          mkdir -p tools output/package output/root
+
+          cp "$APK" output/package/
+
+          curl -fL \
+            "https://raw.githubusercontent.com/7Ji/adumpk/$ADUMPK_COMMIT/adumpk.py" \
+            -o tools/adumpk.py
+
+          python3 tools/adumpk.py \
+            --json output/nand-utils.json \
+            --tar output/nand-utils.tar \
+            --log ERROR "$APK"
+
+          tar --extract --file output/nand-utils.tar \
+            --directory output/root --no-same-owner
+
+          test -x output/root/usr/sbin/nanddump
+          test -x output/root/usr/sbin/nandwrite
+          test -x output/root/usr/sbin/flash_erase
+          test -x output/root/usr/sbin/mtdinfo
+
+          cp openwrt/package/utils/mtd-utils/Makefile output/mtd-utils-Makefile
+          cp tools/adumpk.py output/adumpk.py
+
+      - name: Verify binaries and collect reports
+        run: |
+          set -euo pipefail
+
+          mkdir -p output/report
+
+          {
+            echo "OpenWrt commit: $OPENWRT_COMMIT"
+            echo "Architecture: riscv64_generic"
+            echo "Target: siflower/sf21"
+            echo "Device: bananapi,bpi-rv2-nand"
+
+            echo
+            echo "=== SOURCE PACKAGE ==="
+            grep -E '^(PKG_NAME|PKG_VERSION|PKG_RELEASE|PKG_SOURCE|PKG_HASH):=' openwrt/package/utils/mtd-utils/Makefile
+
+            echo
+            echo "=== PACKAGE FILES ==="
+            find output/root -type f -printf '%p %s bytes\n' | sort
+
+            echo
+            echo "=== ELF FILES ==="
+            file output/root/usr/sbin/nanddump output/root/usr/sbin/nandwrite
+
+            echo
+            echo "=== DYNAMIC DEPENDENCIES ==="
+            readelf -d output/root/usr/sbin/nanddump | grep NEEDED || true
+
+            echo
+            echo "=== NANDDUMP HELP ==="
+            output/root/usr/sbin/nanddump --help 2>&1 || true
+
+            echo
+            echo "=== NANDWRITE HELP ==="
+            output/root/usr/sbin/nandwrite --help 2>&1 || true
+
+          } > output/report/build-report.txt
+
+          sha256sum output/root/usr/sbin/* \
+            > output/report/binary-sha256.txt
+
+          sha256sum output/package/*.apk \
+            > output/report/apk-sha256.txt
+
+          sha256sum output/mtd-utils-Makefile output/adumpk.py \
+            > output/report/source-tools-sha256.txt
+
+          cat output/report/build-report.txt
+          cat output/report/binary-sha256.txt
+
+      - name: Upload NAND tools artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: banana-pi-mtd-utils-openwrt-25.12.3
+          path: |
+            output/root/usr/sbin/
+            output/package/
+            output/report/
+            output/mtd-utils-Makefile
+            output/nand-utils.json
+          if-no-files-found: error
+          retention-days: 30
